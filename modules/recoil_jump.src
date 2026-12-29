@@ -910,6 +910,7 @@ doJump = function(pubIp, localIp, wantUser)
     globals.firedNums = {}   // fresh per-run: don't carry number-vuln skips across targets
     globals.skippedDetail = []
     globals.lastMetaInside = null
+    globals.winLever = null   // fresh per-run: only persist a lever argProbe lands THIS run
     // 1) a SHELL on the victim to run the local exploit from.
     vsh = null
     if lastShell != null then
@@ -917,6 +918,16 @@ doJump = function(pubIp, localIp, wantUser)
         if hc != null and hc.local_ip == localIp then
             vsh = lastShell
             print("  <color=#55FF55>reusing the shell creds already holds on the victim (no re-exploit).</color>")
+        end if
+    end if
+    // FAST-PATH: a repeat box with a saved winning lever - replay just that chain instead
+    // of the full sweep + deep pivot + optArg probe. A shell comes back here; a computer/
+    // file handle is stashed and we stop (that victim exposes no shell anyway).
+    if vsh == null then
+        jc = jumpCachedLever(pubIp, localIp)
+        if jc != null then
+            if jc.act == "done" then return
+            if jc.act == "shell" then vsh = jc.sh
         end if
     end if
     if vsh == null then
@@ -932,6 +943,10 @@ doJump = function(pubIp, localIp, wantUser)
         print("  <color=#888888>No shell-returning vuln. Before the password-reset lever, trying the *-arg vulns WITH the LAN IP (a computer exploit wants it) ...</color>")
         printSkipped()
         argProbe(pubIp, localIp)
+        // Persist the winning optArg lever so the NEXT jump on this box replays just it
+        // (jumpCachedLever above) instead of re-sweeping. argProbe set globals.winLever
+        // when it landed a handle on the victim.
+        if globals.winLever != null then upsertRoute(pubIp, localIp, "", [], "", {"win": encWin(globals.winLever)})
         return
     end if
     vc = vsh.host_computer
