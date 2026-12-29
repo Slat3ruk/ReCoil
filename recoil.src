@@ -58,7 +58,7 @@
 //  rights, no shell/SSH needed.
 // =====================================================================
 
-RECOIL_VERSION = "2.19"
+RECOIL_VERSION = "2.20"
 
 // ---------- command-line arguments (handled BEFORE loading libs) ----------
 arg0 = ""
@@ -1999,6 +1999,13 @@ end function
 // (real ports, not just forwarded) and overflow for a SHELL on the victim.
 getVictimShellInside = function(metaInside, victimIp)
     globals.overflowBudget = OVERFLOW_BUDGET
+    // The inside stage scans the VICTIM's OWN service libs (reached from inside the
+    // LAN) - a DIFFERENT machine than the foothold's public libs the direct/foothold
+    // stages scanned. So its fired-number skips must start FRESH: a zone label fired
+    // against the foothold must not suppress a same-labelled vuln on the victim (that
+    // would wrongly skip the one that could hand back a shell). Still tracks its own
+    // number results within this stage to avoid re-firing a victim vuln.
+    globals.firedNums = {}
     t = newTally("inside")
     for num in [0, 22, 21, 80, 3306, 25, 443, 23, 8080]
         if globals.overflowBudget <= 0 then break
