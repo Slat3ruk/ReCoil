@@ -84,6 +84,25 @@ doCreds = function(pubIp, localIp, wantUser)
             globals.lastShellIp = shownIp
         end if
     end if
+    // If our own exploit here couldn't read /etc/passwd, but a prior optArg
+    // route-in kept a PASSWD-READING handle on THIS victim aside (because
+    // keep-best stashed a shell for `term`), read through that handle instead of
+    // giving up. reads_passwd is what creds needs - a shell that can't read is
+    // worse than a computer that can, for this job.
+    if not acc.readable and globals.victimRead != null and globals.victimRead isa map and globals.victimRead.hasIndex("ip") and globals.victimRead.ip == shownIp then
+        vr = globals.victimRead
+        canRead = false
+        if vr.kind == "file" then
+            canRead = canReadPasswdFile(vr.val)
+        else
+            vc = accessComputer(vr)
+            if vc != null then canRead = canReadPasswd(vc)
+        end if
+        if canRead then
+            print("  <color=#55FF55>using the passwd-reading " + vr.kind + " handle found earlier on " + shownIp + " (the optArg route-in) to read /etc/passwd.</color>")
+            acc = {"ok": 1, "kind": vr.kind, "val": vr.val, "readable": true, "verified": true, "realIp": shownIp, "via": "optArg route-in"}
+        end if
+    end if
     // Is this access confirmed to be ON the target machine? A computer/shell whose
     // local_ip == the target is verified (the proven-paid missions all matched).
     // A file handle (no local_ip) or a handle reporting a different IP is NOT.
