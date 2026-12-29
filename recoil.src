@@ -58,7 +58,7 @@
 //  rights, no shell/SSH needed.
 // =====================================================================
 
-RECOIL_VERSION = "2.16"
+RECOIL_VERSION = "2.17"
 
 // ---------- command-line arguments (handled BEFORE loading libs) ----------
 arg0 = ""
@@ -118,6 +118,7 @@ skippedVulns = 0     // count of harmful (firewall/password) vulns left unfired
 DIAG = false         // when true, creds prints what each exploit returns (debug)
 OVERFLOW_BUDGET = 10  // max overflow() calls per creds run (too many destabilises the game)
 overflowBudget = 10  // live counter, reset each getAccess
+firedNums = {}       // zones whose overflow returned a NUMBER (firewall/password-reset) - skip re-firing within a run
 
 // ---------- route database (persisted on OUR machine) ----------------
 // Burt wants ReCoil to REMEMBER routes between runs so a machine can be
@@ -1252,8 +1253,10 @@ getVictimShell = function(pubIp, localIp)
     for mlib in libs
         for pr in scanPairs(mlib)
             if globals.overflowBudget <= 0 then return null
+            if globals.firedNums.hasIndex(pr.zone) then continue
             globals.overflowBudget = globals.overflowBudget - 1
             res = mlib.overflow(pr.addr, pr.zone, localIp)
+            if typeof(res) == "number" then globals.firedNums[pr.zone] = 1
             if typeof(res) == "shell" then
                 hc = res.host_computer
                 if hc != null and (localIp == "" or hc.local_ip == localIp) then return res
@@ -1821,10 +1824,146 @@ doJumpResult = function(content, localIp, pubIp, wantUser)
     return {"ok": true, "creds": creds, "reply": reply}
 end function
 
+// ---------- deep pivot (computer-only victim) ------------------------
+// When no bounced overflow returns a SHELL on the victim (it only hands back
+// guest computer/file handles), we can't scp+build+launch the exploit there.
+// 5hell's route: get a shell on the FOOTHOLD (the forwarding machine, directly
+// reachable), anchor metaxploit ON it (the `fetch` trick), then net_use the
+// victim's OWN services FROM INSIDE the LAN (which sees its real ports, not just
+// the forwarded one) for a shell. CONFIRMED from net.5pk.src (fetch) + 5phinx.
+
+// Land a SHELL on the foothold itself: overflow its exposed service libs DIRECTLY
+// (no bounce 3rd-arg, so the hit lands on the forwarding machine, not the victim).
+getFootholdShell = function(pubIp)
+    router = get_router(pubIp)
+    if router == null then return null
+    ports = used_ports(router)
+    if ports == null or typeof(ports) != "list" then return null
+    globals.overflowBudget = OVERFLOW_BUDGET
+    for p in ports
+        if p.is_closed then continue
+        sess = metax.net_use(pubIp, port_number(p))
+        if sess == null then continue
+        mlib = sess.dump_lib
+        if mlib == null then continue
+        for pr in scanPairs(mlib)
+            if globals.overflowBudget <= 0 then return null
+            if globals.firedNums.hasIndex(pr.zone) then continue
+            globals.overflowBudget = globals.overflowBudget - 1
+            res = mlib.overflow(pr.addr, pr.zone)
+            if typeof(res) == "number" then globals.firedNums[pr.zone] = 1
+            if typeof(res) == "shell" then return res
+        end for
+    end for
+    return null
+end function
+
+// 5hell `fetch`: anchor metaxploit on a target shell's machine so its net_use runs
+// from THAT machine's vantage. Returns a MetaxploitLib or null. CONFIRMED from
+// net.5pk.src L2866-2918 (scp metaxploit.so -> write a 1-line include_lib bootstrap
+// -> build+launch on the target -> read it back from get_custom_object.fetched).
+attachMetax = function(tshell)
+    comp = tshell.host_computer
+    if comp == null then return null
+    localComp = get_shell.host_computer
+    mxPath = "/lib/metaxploit.so"
+    mx = localComp.File(mxPath)
+    if mx == null then
+        mxPath = current_path + "/metaxploit.so"
+        mx = localComp.File(mxPath)
+    end if
+    if mx == null then
+        print("  <color=#888888>  deep pivot: can't find our own metaxploit.so to upload.</color>")
+        return null
+    end if
+    mx.chmod("o+rwx")
+    get_shell.scp(mxPath, "/home/guest", tshell)
+    comp.touch("/home/guest", "rc_fetch.src")
+    imp = comp.File("/home/guest/rc_fetch.src")
+    if imp == null then
+        print("  <color=#888888>  deep pivot: can't write the bootstrap to the foothold's /home/guest.</color>")
+        return null
+    end if
+    imp.set_content("get_custom_object.fetched = include_lib(""/home/guest/metaxploit.so"")")
+    if get_custom_object.hasIndex("fetched") then get_custom_object.remove("fetched")
+    tshell.build("/home/guest/rc_fetch.src", "/home/guest")
+    tshell.launch("/home/guest/rc_fetch")
+    wait(1)
+    // tidy the bootstrap (leave metaxploit.so as an rkit, like jump does)
+    bf = comp.File("/home/guest/rc_fetch.src")
+    if bf != null then bf.delete
+    bb = comp.File("/home/guest/rc_fetch")
+    if bb != null then bb.delete
+    if get_custom_object.hasIndex("fetched") then return get_custom_object.fetched
+    return null
+end function
+
+// From an INSIDE-the-LAN metaxploit vantage, net_use the victim's own services
+// (real ports, not just forwarded) and overflow for a SHELL on the victim.
+getVictimShellInside = function(metaInside, victimIp)
+    globals.overflowBudget = OVERFLOW_BUDGET
+    for num in [0, 22, 21, 80, 3306, 25, 443, 23, 8080]
+        sess = metaInside.net_use(victimIp, num)
+        if sess == null then continue
+        mlib = sess.dump_lib
+        if mlib == null then continue
+        for pr in scanPairs(mlib)
+            if globals.overflowBudget <= 0 then return null
+            if globals.firedNums.hasIndex(pr.zone) then continue
+            globals.overflowBudget = globals.overflowBudget - 1
+            res = mlib.overflow(pr.addr, pr.zone)
+            if typeof(res) == "number" then globals.firedNums[pr.zone] = 1
+            if typeof(res) == "shell" then
+                hc = res.host_computer
+                if hc != null and hc.local_ip == victimIp then return res
+            end if
+        end for
+    end for
+    // fallback: the victim may run SSH/FTP with a password-less guest
+    for svc in [{"p": 22, "s": "ssh"}, {"p": 21, "s": "ftp"}]
+        gs = get_shell.connect_service(victimIp, svc.p, "guest", "", svc.s)
+        if typeof(gs) == "shell" or typeof(gs) == "ftpshell" then
+            hc = gs.host_computer
+            if hc != null and hc.local_ip == victimIp then
+                print("  <color=#55FF55>  deep pivot: guest shell via connect_service on " + svc.s + ".</color>")
+                return gs
+            end if
+        end if
+    end for
+    return null
+end function
+
+// Orchestrate the deep pivot: foothold shell -> metaxploit inside -> victim shell.
+deepPivotShell = function(pubIp, localIp)
+    footShell = getFootholdShell(pubIp)
+    if footShell == null then
+        print("  <color=#FFAA00>  deep pivot: no SHELL on the foothold either - the forwarded services gave no shell-returning vuln. Dead end for the local-exploit route here.</color>")
+        return null
+    end if
+    fhc = footShell.host_computer
+    fip = "?"
+    if fhc != null then fip = fhc.local_ip
+    print("  <color=#55FF55>  deep pivot: shell on the foothold " + fip + ".</color>")
+    metaInside = attachMetax(footShell)
+    if metaInside == null then
+        print("  <color=#FFAA00>  deep pivot: couldn't anchor metaxploit on the foothold (fetch failed) - can't net_use from inside.</color>")
+        return null
+    end if
+    print("  <color=#55FF55>  deep pivot: metaxploit anchored on the foothold - net_use now runs from INSIDE the LAN.</color>")
+    vsh = getVictimShellInside(metaInside, localIp)
+    if vsh == null then
+        print("  <color=#FFAA00>  deep pivot: from inside, net_use to " + localIp + " still found no shell (and guest ssh/ftp didn't connect). This victim exposes no shell to us at all - next lever is a password-reset vuln. Send this over.</color>")
+        return null
+    end if
+    print("  <color=#55FF55>  deep pivot: landed a SHELL on the victim " + localIp + " from inside!</color>")
+    return vsh
+end function
+
 doJump = function(pubIp, localIp, wantUser)
     tgt = localIp
     if tgt == "" then tgt = pubIp
     print("<color=#55FFFF>ReCoil jump @ " + tgt + "</color>  (local root escalation on the victim)")
+    globals.firedNums = {}   // fresh per-run: don't carry number-vuln skips across targets
     // 1) a SHELL on the victim to run the local exploit from.
     vsh = null
     if lastShell != null then
@@ -1835,12 +1974,16 @@ doJump = function(pubIp, localIp, wantUser)
         end if
     end if
     if vsh == null then
-        print("  landing a shell on the victim ...")
+        print("  landing a shell on the victim (direct bounce) ...")
         vsh = getVictimShell(pubIp, localIp)
     end if
     if vsh == null then
-        print("  <color=#FFAA00>Couldn't get a SHELL on the victim - the local-exploit jump needs a shell to run from.</color>")
-        print("  <color=#888888>Run 'creds " + pubIp + " " + localIp + "' first; if it only ever lands a computer here, no shell-returning vuln exists and we'd need another route.</color>")
+        print("  <color=#FFAA00>no direct shell-returning vuln on the victim - trying the DEEP PIVOT (shell the foothold, run metaxploit from inside the LAN) ...</color>")
+        vsh = deepPivotShell(pubIp, localIp)
+    end if
+    if vsh == null then
+        print("  <color=#FFAA00>Couldn't get a SHELL on the victim, direct or via the deep pivot.</color>")
+        print("  <color=#888888>The diag lines above show where it stopped. If the foothold gave a shell but inside-net_use found none, the next lever is a password-reset vuln on the victim.</color>")
         return
     end if
     vc = vsh.host_computer
