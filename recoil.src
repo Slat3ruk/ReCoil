@@ -53,7 +53,7 @@
 //
 // =====================================================================
 
-RECOIL_VERSION = "2.59"
+RECOIL_VERSION = "2.60"
 
 // ---------- command-line arguments (handled BEFORE loading libs) ----------
 arg0 = ""
@@ -383,6 +383,14 @@ while true
                 cpub = tok[1]
                 clip = ""
                 if tok.len >= 3 and is_valid_ip(tok[2]) == 1 then clip = tok[2]
+                if clip == "" and is_valid_ip(cpub) == 1 then
+                    rp = resolvePubFor(cpub)
+                    if rp != "" then
+                        clip = cpub
+                        cpub = rp
+                        print("<color=#888888>using route " + cpub + " -> " + clip + " (you gave only the victim IP).</color>")
+                    end if
+                end if
                 doClean(cpub, clip)
             end if
         end if
