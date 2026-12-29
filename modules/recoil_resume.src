@@ -171,6 +171,45 @@ credsCachedAccess = function(pub, local)
     return {"ok": 1, "kind": rd.kind, "val": rd.val, "readable": true, "verified": res.verified, "realIp": res.realIp, "via": "cached lever (" + win.mode + ")"}
 end function
 
+// jump FAST-PATH (v2.53): on a repeat box, replay the saved winning lever instead of
+// re-sweeping every vuln + the deep pivot + the whole optArg probe (Burt: "after the
+// first go it should fire only the exploit that actually worked"). Returns:
+//   {"act":"shell","sh":<shell>} - re-held a SHELL on the victim; jump escalates with it.
+//   {"act":"done"}               - re-held a computer/file handle (victim exposes no
+//                                  shell); it's stashed for creds/clean/intel, jump stops.
+//   null                         - no saved lever, or the replay didn't land; jump sweeps.
+jumpCachedLever = function(pub, local)
+    if local == "" then return null
+    r = null
+    for rt in loadRoutes()
+        if rt.pub == pub and rt.local == local then
+            r = rt
+            break
+        end if
+    end for
+    if r == null or not r.hasIndex("win") or r.win == "" then return null
+    win = decWin(r.win)
+    if win.mode == "" then return null
+    print("  <color=#888888>known route (cached " + win.mode + ":" + win.port + ") - replaying the saved way in first, skipping the full sweep ...</color>")
+    res = replayLever(pub, local, win)
+    if res == null then
+        print("  <color=#FFAA00>  cached path didn't land - running the full probe instead.</color>")
+        return null
+    end if
+    stashGoAccess(res, local)
+    if globals.winLever != null then upsertRoute(pub, local, "", [], "", {"win": encWin(globals.winLever)})
+    if res.acc != null and res.acc.kind == "shell" and res.acc.ip == local then
+        print("  <color=#55FF55>  cached way in re-held a shell on " + local + " - escalating with it.</color>")
+        return {"act": "shell", "sh": res.acc.val}
+    end if
+    k = "handle"
+    if res.acc != null then k = res.acc.kind
+    rd = ""
+    if res.victimRead != null then rd = " (reads passwd)"
+    print("  <color=#55FF55>  cached way in re-held a " + k + " on " + local + rd + " - held for creds/clean/intel (this victim exposes no shell to us).</color>")
+    return {"act": "done"}
+end function
+
 // `go <#N>` / `go <pub> <local>`: re-enter a saved target at the access we last
 // held. Replays the cached lever; falls back to the full getAccess + inside probe
 // (and re-caches) if it fails. Leaves the handle held and reports what's next.
