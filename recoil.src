@@ -48,7 +48,7 @@
 //  manual is ground truth. scan/ports use already-proven APIs.
 // =====================================================================
 
-RECOIL_VERSION = "2.4"
+RECOIL_VERSION = "2.5"
 
 // ---------- command-line arguments (handled BEFORE loading libs) ----------
 arg0 = ""
@@ -240,6 +240,23 @@ updateRouteLog = function(local, state)
     print("  <color=#888888>route log state -> " + state + "</color>")
 end function
 
+// Parse a "#2" or "2" token into a 1-based route number, or 0 if not an index.
+asRouteIndex = function(t)
+    s = t
+    if s.len > 0 and s[0] == "#" then s = s[1:]
+    if s == "" then return 0
+    for ch in s
+        if ch < "0" or ch > "9" then return 0
+    end for
+    return s.to_int
+end function
+
+routeByIndex = function(n)
+    routes = loadRoutes()
+    if n < 1 or n > routes.len then return null
+    return routes[n - 1]
+end function
+
 routeReply = function(r)
     for c in r.logins
         if r.wantUser != "" then
@@ -258,7 +275,7 @@ showRoutesWindow = function(routes)
     col.add_label("rHdr", "Saved routes (" + routes.len + ") - vault: " + ROUTES_PATH)
     i = 0
     for r in routes
-        head = r.pub + " -> " + r.local + "   [" + r.logState + "]"
+        head = "#" + (i + 1) + "  " + r.pub + " -> " + r.local + "   [" + r.logState + "]"
         if r.wantUser != "" then head = head + "  user:" + r.wantUser
         col.add_label("rh" + i, head)
         rep = routeReply(r)
@@ -286,11 +303,16 @@ showRoutesWindow = function(routes)
     end while
 end function
 
-doRoutes = function(sub)
+doRoutes = function(sub, arg2)
     routes = loadRoutes()
     if sub == "clear" then
-        saveRoutes([])
-        print("<color=#FFAA00>Cleared all saved routes.</color>")
+        if arg2 == "yes" or arg2 == "confirm" then
+            saveRoutes([])
+            print("<color=#FFAA00>Cleared all saved routes.</color>")
+        else
+            print("<color=#FF5555>'routes clear' empties ALL " + routes.len + " saved route(s)</color> - that list is how you find machines with logs still to clean.")
+            print("  <color=#FFAA00>Re-run 'routes clear yes' to confirm.</color>")
+        end if
         return
     end if
     if routes.len == 0 then
@@ -299,13 +321,15 @@ doRoutes = function(sub)
         return
     end if
     print("<color=#55FFFF>Saved routes (" + routes.len + "):</color>")
-    print("  " + pad("public", 17) + pad("victim", 17) + pad("via", 25) + pad("log", 13) + "reply")
+    print("  " + pad("#", 4) + pad("public", 17) + pad("victim", 17) + pad("via", 25) + pad("log", 13) + "reply")
+    i = 1
     for r in routes
         rep = routeReply(r)
         if rep == "" then rep = "-"
-        print("  " + pad(r.pub, 17) + pad(r.local, 17) + pad(r.via, 25) + pad(r.logState, 13) + rep)
+        print("  " + pad("" + i, 4) + pad(r.pub, 17) + pad(r.local, 17) + pad(r.via, 25) + pad(r.logState, 13) + rep)
+        i = i + 1
     end for
-    print("  <color=#888888>'clean <public> <victim>' re-enters a route to wipe its log; 'routes clear' empties the list.</color>")
+    print("  <color=#888888>recall by number: 'clean #N' re-enters that route, 'creds #N' re-runs it. 'routes clear' empties the list.</color>")
     showRoutesWindow(routes)
 end function
 
@@ -953,7 +977,8 @@ while true
         print("  clean [pubIp] [localIp]       show + wipe /var/system.log on the")
         print("                                target (no args = last target)")
         print("  routes [clear]                list saved routes (remembered across")
-        print("                                runs); 'routes clear' empties them")
+        print("                                runs); 'routes clear yes' empties them")
+        print("  creds #N / clean #N           recall saved route N from 'routes'")
         print("  ports                         reprint last scan")
         print("  info                current target / last shell")
         print("  clear               clear screen")
@@ -987,20 +1012,31 @@ while true
         end if
     else if cmd == "creds" then
         if tok.len < 2 then
-            print("usage: creds <pubIp> <localIp> [user]   (or: creds <ip> [user])")
+            print("usage: creds <pubIp> <localIp> [user]   (or: creds <ip> [user], or creds #N from 'routes')")
         else
-            pub = tok[1]
-            lip = ""
-            wu = ""
-            if tok.len >= 3 then
-                if is_valid_ip(tok[2]) == 1 then
-                    lip = tok[2]
-                    if tok.len >= 4 then wu = tok[3]
+            ridx = asRouteIndex(tok[1])
+            if ridx > 0 then
+                r = routeByIndex(ridx)
+                if r == null then
+                    print("<color=#FF5555>no route #" + ridx + " - type 'routes' to see them.</color>")
                 else
-                    wu = tok[2]
+                    print("<color=#888888>route #" + ridx + ": " + r.pub + " -> " + r.local + "</color>")
+                    doCreds(r.pub, r.local, r.wantUser)
                 end if
+            else
+                pub = tok[1]
+                lip = ""
+                wu = ""
+                if tok.len >= 3 then
+                    if is_valid_ip(tok[2]) == 1 then
+                        lip = tok[2]
+                        if tok.len >= 4 then wu = tok[3]
+                    else
+                        wu = tok[2]
+                    end if
+                end if
+                doCreds(pub, lip, wu)
             end if
-            doCreds(pub, lip, wu)
         end if
     else if cmd == "exploit" then
         if tok.len < 2 then
@@ -1014,15 +1050,28 @@ while true
         if tok.len < 2 then
             doClean("", "")
         else
-            cpub = tok[1]
-            clip = ""
-            if tok.len >= 3 and is_valid_ip(tok[2]) == 1 then clip = tok[2]
-            doClean(cpub, clip)
+            ridx = asRouteIndex(tok[1])
+            if ridx > 0 then
+                r = routeByIndex(ridx)
+                if r == null then
+                    print("<color=#FF5555>no route #" + ridx + " - type 'routes' to see them.</color>")
+                else
+                    print("<color=#888888>route #" + ridx + ": " + r.pub + " -> " + r.local + "</color>")
+                    doClean(r.pub, r.local)
+                end if
+            else
+                cpub = tok[1]
+                clip = ""
+                if tok.len >= 3 and is_valid_ip(tok[2]) == 1 then clip = tok[2]
+                doClean(cpub, clip)
+            end if
         end if
     else if cmd == "routes" then
         sub = ""
         if tok.len >= 2 then sub = tok[1].lower
-        doRoutes(sub)
+        arg2 = ""
+        if tok.len >= 3 then arg2 = tok[2].lower
+        doRoutes(sub, arg2)
     else if cmd == "info" then
         if targetIp == "" then
             print("target: (none)")
