@@ -53,7 +53,7 @@
 //
 // =====================================================================
 
-RECOIL_VERSION = "2.32"
+RECOIL_VERSION = "2.33"
 
 // ---------- command-line arguments (handled BEFORE loading libs) ----------
 arg0 = ""
@@ -120,6 +120,7 @@ scanRows = []        // list of maps {num, service, version, closed}
 lastShell = null     // a shell object landed by exploit/creds
 lastShellIp = ""
 lastAccess = null    // {kind, val, ip} of the last machine we gained access to
+victimRead = null    // {kind, val, ip} best PASSWD-READING handle found on the victim (kept aside from lastAccess, which may be a shell for `term` that can't read); creds uses this to read /etc/passwd
 skippedVulns = 0     // count of harmful (firewall/password) vulns left unfired
 skippedDetail = []   // {zone, desc, why} of vulns we chose NOT to fire (so we can SHOW them as a clue)
 DIAG = false         // when true, creds prints what each exploit returns (debug)

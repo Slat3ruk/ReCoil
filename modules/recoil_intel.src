@@ -25,6 +25,15 @@ viaOrUnknown = function(v)
     return v
 end function
 
+// Where this record's data came from - so a report in a fresh terminal (no live
+// session, hydrated from the saved route vault) isn't mistaken for "nothing".
+intelSource = function(rec)
+    if rec.live and rec.sawRoute then return "live session + saved route"
+    if rec.live then return "live session"
+    if rec.sawRoute then return "saved route (no live session held)"
+    return "no saved route and no live session - run creds/jump/setpass on this target first"
+end function
+
 // "user : pass" lines (pass blank = not deciphered)
 loginsText = function(logins)
     if logins == null or logins.len == 0 then return "(none recovered yet)"
@@ -50,7 +59,7 @@ end function
 
 // Assemble the intel record for pub/local from the route vault + live state.
 buildIntel = function(pub, local)
-    rec = {"pub": pub, "local": local, "host": "", "priv": "", "handle": "", "via": "", "logins": [], "logState": "unknown", "type": "creds", "mailId": "", "client": "", "wantUser": "", "answered": "0", "ports": []}
+    rec = {"pub": pub, "local": local, "host": "", "priv": "", "handle": "", "via": "", "logins": [], "logState": "unknown", "type": "creds", "mailId": "", "client": "", "wantUser": "", "answered": "0", "ports": [], "live": false, "sawRoute": false}
     // saved route: prefer an exact pub+local match, else by local alone
     r = null
     routes = loadRoutes()
@@ -69,6 +78,7 @@ buildIntel = function(pub, local)
         end for
     end if
     if r != null then
+        rec.sawRoute = true
         rec.via = r.via
         rec.logins = r.logins
         rec.logState = r.logState
@@ -83,6 +93,7 @@ buildIntel = function(pub, local)
     // live handle, if we currently hold one on this machine
     acc = globals.lastAccess
     if acc != null and acc isa map and acc.hasIndex("ip") and (acc.ip == rec.local or acc.ip == rec.pub) then
+        rec.live = true
         if acc.hasIndex("kind") then rec.handle = acc.kind
         rec.priv = resolvePriv(acc)
         c = accessComputer(acc)
@@ -106,6 +117,7 @@ intelText = function(rec)
     L.push("================ ReCoil intel ================")
     L.push("time   : " + current_date)
     L.push("target : " + rec.pub + " -> " + rec.local)
+    L.push("source : " + intelSource(rec))
     L.push("host   : " + orUnknown(rec.host))
     accl = "(not currently held)"
     if rec.handle != "" then accl = rec.handle + " / " + rec.priv
@@ -175,6 +187,8 @@ showIntelWindow = function(rec)
     win.show
     win.add_label("hdr", "<b>TARGET INTEL</b>   " + rec.pub + " -> " + rec.local)
     wait(0.2)
+    win.add_label("src", "<color=#888888>source: " + intelSource(rec) + "</color>")
+    wait(0.15)
     win.add_label("host", "host: " + orUnknown(rec.host))
     wait(0.15)
     accl = "access: (not currently held)"
@@ -220,6 +234,7 @@ doIntel = function(pub, local)
     accl = "(not held)"
     if rec.handle != "" then accl = rec.handle + "/" + rec.priv
     print("<color=#55FFFF>intel " + rec.pub + " -> " + rec.local + "</color>")
+    print("  <color=#888888>source: " + intelSource(rec) + "</color>")
     print("  access: " + accl + "   way in: " + viaOrUnknown(rec.via) + "   log: " + rec.logState)
     print("  " + rec.logins.len + " login(s) recovered, " + rec.ports.len + " port(s) scanned")
     err = writeIntel(rec)

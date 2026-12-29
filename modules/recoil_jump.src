@@ -714,8 +714,9 @@ argProbe = function(pubIp, localIp)
     onVictim = 0        // usable handles that landed ON the victim (local_ip match)
     elsewhereHits = 0   // usable computer/shell on a DIFFERENT machine (wrong box)
     unverifHits = 0     // usable file handle, no local_ip - can't prove it's the victim
-    best = null         // best victim-matching handle (shell>computer>file, readable preferred)
+    best = null         // best victim-matching handle (shell>computer>file, readable preferred) - for lastAccess / term
     bestScore = -1
+    bestRead = null     // best PASSWD-READING victim handle (reads_passwd=1) - for creds, regardless of kind
     seenZone = {}
     for L in libs
         if budget <= 0 then break
@@ -744,6 +745,9 @@ argProbe = function(pubIp, localIp)
                         bestScore = sc
                         best = info.acc
                     end if
+                    // keep the first PASSWD-READING victim handle aside - creds needs
+                    // reads_passwd, which can be a computer even when `best` is a shell.
+                    if info.readsPasswd and bestRead == null then bestRead = info.acc
                 else if info.verifiable then
                     // computer/shell, but NOT the victim (e.g. the foothold) - never stash
                     elsewhereHits = elsewhereHits + 1
@@ -755,7 +759,11 @@ argProbe = function(pubIp, localIp)
         end for
     end for
     final = best
+    if bestRead != null then globals.victimRead = bestRead
     print("  <color=#888888>  optArg probe: fired " + tried + " - on-victim " + onVictim + ", other-machine " + elsewhereHits + ", unverifiable-file " + unverifHits + ".</color>")
+    if bestRead != null and (final == null or final.kind != "file") and bestRead != final then
+        print("  <color=#55FF55>  a passwd-reading handle on " + localIp + " was also kept aside - 'creds " + pubIp + " " + localIp + "' will read /etc/passwd through it.</color>")
+    end if
     if final != null then
         globals.lastAccess = final
         if final.kind == "shell" then
