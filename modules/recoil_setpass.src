@@ -87,19 +87,57 @@ doSetpass = function(pubIp, localIp, password, manualUser)
     globals.readLines = true   // we MUST read the game's printed line to learn the user
     globals.lastMetaInside = null
 
-    // 1) reach the victim's OWN libs via the deep pivot (a reset can't bounce).
-    print("  reaching the victim's own libs (deep pivot) ...")
+    // 1) reach the victim's OWN libs. A reset can't bounce - the reset vuln must sit on
+    //    the victim's own lib, so we need an inside-the-subnet vantage. Try in order:
+    //    (a) a multi-hop pivot a prior creds already anchored on the victim's OWN subnet
+    //        (the .2-fronts-.3 case - same mechanism creds/jump use), reached via the
+    //        held pivot shell; (b) a one-hop foothold shell on the router.
+    //    `insideShell` is the shell inside the victim's subnet we also log in THROUGH.
     metaInside = null
-    footShell = getFootholdShell(pubIp)
-    if footShell != null then
-        fhc = footShell.host_computer
-        fip = "?"
-        if fhc != null then fip = fhc.local_ip
-        print("  <color=#55FF55>  foothold shell on " + fip + ".</color>")
-        metaInside = attachMetax(footShell)
-        if metaInside != null then
-            globals.lastMetaInside = metaInside
-            print("  <color=#55FF55>  metaxploit anchored inside the LAN - can scan the victim's own libs.</color>")
+    insideShell = null
+    footShell = null
+    ph = globals.pivotHold
+    if ph != null and ph isa map and ph.hasIndex("shell") and ph.hasIndex("ip") and subnetOf(ph.ip) == subnetOf(localIp) then
+        print("  reusing the multi-hop pivot creds established on " + ph.ip + " (the victim's own subnet) ...")
+        mi = attachMetax(ph.shell)
+        if mi != null then
+            metaInside = mi
+            insideShell = ph.shell
+            globals.lastMetaInside = mi
+            print("  <color=#55FF55>  metaxploit anchored on the pivot " + ph.ip + " - can scan " + localIp + "'s own libs from inside its subnet.</color>")
+        else
+            print("  <color=#FFAA00>  couldn't re-anchor metaxploit on the pivot " + ph.ip + " - falling back to the foothold route.</color>")
+        end if
+    end if
+    if metaInside == null then
+        print("  reaching the victim's own libs (deep pivot) ...")
+        footShell = getFootholdShell(pubIp)
+        if footShell != null then
+            fhc = footShell.host_computer
+            fip = "?"
+            if fhc != null then fip = fhc.local_ip
+            print("  <color=#55FF55>  foothold shell on " + fip + ".</color>")
+            metaInside = attachMetax(footShell)
+            if metaInside != null then
+                insideShell = footShell
+                globals.lastMetaInside = metaInside
+                print("  <color=#55FF55>  metaxploit anchored inside the LAN - can scan the victim's own libs.</color>")
+            end if
+        end if
+    end if
+    // (c) still no inside vantage? The victim may be 2 hops deep with no router foothold
+    //     shell (the Chartad case). Run the SAME multi-hop probe creds uses - it lands a
+    //     SHELL on a machine in the victim's OWN subnet and anchors metaxploit there -
+    //     then reuse that anchor. Makes a cold `setpass <pub> <local> <user> <pass>`
+    //     self-sufficient, just like creds became self-sufficient.
+    if metaInside == null then
+        print("  <color=#55FFFF>  no inside vantage yet - running the multi-hop probe (creds' mechanism) to anchor on " + localIp + "'s own subnet ...</color>")
+        credsInsideProbe(pubIp, localIp)
+        ph2 = globals.pivotHold
+        if ph2 != null and ph2 isa map and ph2.hasIndex("shell") and ph2.hasIndex("ip") and subnetOf(ph2.ip) == subnetOf(localIp) and globals.lastMetaInside != null then
+            metaInside = globals.lastMetaInside   // credsInsideProbe already anchored metax on the pivot - reuse it
+            insideShell = ph2.shell
+            print("  <color=#55FF55>  anchored on the pivot " + ph2.ip + " (the victim's subnet) - can scan " + localIp + "'s own libs.</color>")
         end if
     end if
 
@@ -138,9 +176,9 @@ doSetpass = function(pubIp, localIp, password, manualUser)
         if L.onVictim then vports.push(L.src)
     end for
     if vports.len > 0 then
-        print("  <color=#55FF55>  topology: victim " + localIp + " is reachable from this pivot (one hop) on " + previewNames(vports) + " - a reset on its own lib can land here.</color>")
+        print("  <color=#55FF55>  topology: victim " + localIp + " is reachable from the current anchor on " + previewNames(vports) + " - a reset on its own lib can land here.</color>")
     else
-        print("  <color=#FFAA00>  topology: the victim exposes NO reachable port from this one-hop pivot (all 'Port not found'). 10.0.21.x is likely a subnet DEEPER than the foothold's 192.168.1.x - reaching it would need a SECOND pivot hop (anchor on the inner gateway, then net_use from there). Reporting this; the two-hop pivot isn't built yet.</color>")
+        print("  <color=#FFAA00>  topology: no port on " + localIp + " is reachable from the current vantage (all 'Port not found'). Need an inside anchor on the victim's own subnet - run 'creds " + pubIp + " " + localIp + "' first to establish the multi-hop pivot, then retry 'setpass'.</color>")
     end if
 
     // MANUAL mode (Burt reads the reset username off-screen - needed because
@@ -153,7 +191,8 @@ doSetpass = function(pubIp, localIp, password, manualUser)
             if L.onVictim then victimLibs.push(L)
         end for
         if victimLibs.len == 0 then
-            print("  <color=#FFAA00>  can't reset '" + manualUser + "' on " + localIp + " - no victim lib is reachable from here (see topology above). Needs the second hop.</color>")
+            print("  <color=#FFAA00>  can't reset '" + manualUser + "' on " + localIp + " - no victim lib is reachable from here (see topology above).</color>")
+            print("  <color=#888888>  if this victim sits 2 hops deep (behind another machine), run 'creds " + pubIp + " " + localIp + "' first - it establishes the multi-hop pivot, then 'setpass' reuses it.</color>")
             return
         end if
         print("  <color=#FFAA00>  manual reset: will inject '" + password + "' for user '" + manualUser + "' on " + localIp + " (firing the victim's own vulns, then logging in).</color>")
@@ -167,7 +206,7 @@ doSetpass = function(pubIp, localIp, password, manualUser)
             return
         end if
         base = get_shell
-        if footShell != null then base = footShell   // from inside the LAN reaches a deep victim
+        if insideShell != null then base = insideShell   // log in from INSIDE the victim's subnet (reaches a 1- or 2-hop deep victim)
         landed = null
         mbudget = SETPASS_BUDGET
         for L in victimLibs
@@ -205,7 +244,9 @@ doSetpass = function(pubIp, localIp, password, manualUser)
         nextStep = "Now 'creds " + pubIp + " " + localIp + "' to read passwd"
         if mpriv == "root" then nextStep = nextStep + ", or 'nuke' (that login is root)"
         print("  <color=#55FF55>  ROUTE IN: verified login as '" + manualUser + "' on " + localIp + " (priv " + mpriv + ") - stashed as lastAccess. " + nextStep + ".</color>")
-        upsertRoute(pubIp, localIp, "setpass", [], "needs_clean", {"type": "creds"})
+        print("  <color=#55FF55>  mission reply line (the password we just set): " + manualUser + " " + password + "</color>")
+        print("  <color=#888888>  (that's a RESET password, not the original - in-game unknown whether a 'get credentials' mission accepts a reset login; worth a test.)</color>")
+        upsertRoute(pubIp, localIp, "setpass", [{"user": manualUser, "pass": password}], "needs_clean", {"type": "creds"})
         autoIntel(pubIp, localIp)
         return
     end if
@@ -306,7 +347,7 @@ doSetpass = function(pubIp, localIp, password, manualUser)
     // 7) log in with the injected password -> a VERIFIED shell on the victim.
     print("  logging in as '" + pick.user + "' with the injected password ...")
     base = get_shell
-    if footShell != null then base = footShell   // from inside the LAN reaches a deep victim
+    if insideShell != null then base = insideShell   // log in from INSIDE the victim's subnet (reaches a 1- or 2-hop deep victim)
     landed = null
     for svc in [{"p": 22, "s": "ssh"}, {"p": 21, "s": "ftp"}]
         sh = base.connect_service(localIp, svc.p, pick.user, password, svc.s)
@@ -342,6 +383,8 @@ doSetpass = function(pubIp, localIp, password, manualUser)
     else
         print("  <color=#55FF55>  now 'creds " + pubIp + " " + localIp + "' to read passwd, or 'jump' to escalate to root for a nuke.</color>")
     end if
-    upsertRoute(pubIp, localIp, "setpass", [], "needs_clean", {"type": "creds"})
+    print("  <color=#55FF55>  mission reply line (the password we just set): " + pick.user + " " + password + "</color>")
+    print("  <color=#888888>  (that's a RESET password, not the original - in-game unknown whether a 'get credentials' mission accepts a reset login; worth a test.)</color>")
+    upsertRoute(pubIp, localIp, "setpass", [{"user": pick.user, "pass": password}], "needs_clean", {"type": "creds"})
     autoIntel(pubIp, localIp)
 end function

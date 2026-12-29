@@ -53,7 +53,7 @@
 //
 // =====================================================================
 
-RECOIL_VERSION = "2.37"
+RECOIL_VERSION = "2.38"
 
 // ---------- command-line arguments (handled BEFORE loading libs) ----------
 arg0 = ""
@@ -133,6 +133,7 @@ overflowBudget = 10  // live counter, reset each getAccess
 firedNums = {}       // zones whose overflow returned a NUMBER (firewall/password-reset) - skip re-firing within a run
 lastMetaInside = null // a metaxploit lib anchored on the foothold (inside-LAN vantage), kept for the optArg probe
 pivotShell = null    // an intermediate SHELL on the victim's own subnet, captured by argProbe - anchor metax on it to reach a victim one hop deeper (multi-hop)
+pivotHold = null     // {shell, ip} of the intermediate pivot a successful multi-hop creds anchored on - kept so 'jump' can scp metaxploit to a 2-hop victim THROUGH it (same subnet), not from home
 winLever = null      // {mode, port, zone, arg} of the exploit path that last got us IN (cached per route so 'go' replays it)
 winZone = ""         // the vuln label of the winning overflow (a hint - tryLibForVictim/argProbe set it on a readable find)
 ARG_BUDGET = 16      // cap on overflows the optArg route-in probe may fire

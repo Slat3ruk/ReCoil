@@ -852,6 +852,7 @@ credsInsideProbe = function(pubIp, localIp)
     if localIp == "" then return null
     globals.lastMetaInside = null
     globals.pivotShell = null
+    globals.pivotHold = null   // rebuilt below if a multi-hop pivot is anchored
     footShell = getFootholdShell(pubIp)
     if footShell != null then
         fhc = footShell.host_computer
@@ -884,10 +885,19 @@ credsInsideProbe = function(pubIp, localIp)
         end if
         globals.lastMetaInside = mi2
         globals.pivotShell = null   // don't chain again from the inside-only pass
+        // keep this pivot (same subnet as the victim, metaxploit.so already uploaded to
+        // its /home/guest) so 'jump' can scp the kit to the 2-hop victim THROUGH it.
+        globals.pivotHold = {"shell": pivot, "ip": pip}
         print("  <color=#55FF55>  metaxploit anchored on " + pip + " - re-probing " + localIp + " from inside its subnet ...</color>")
-        argProbe(pubIp, localIp, true)   // inside-only: scan the victim's OWN libs from the intermediate
+        got = argProbe(pubIp, localIp, true)   // inside-only: scan the victim's OWN libs from the intermediate
         vr = globals.victimRead
         if vr != null and vr isa map and vr.hasIndex("ip") and vr.ip == localIp then return vr
+        // argProbe may have stashed a victim handle (one that just can't read passwd) in
+        // lastAccess and ALREADY reported the ROUTE IN - don't contradict it with a
+        // "no route found" line. Only report failure when the pivot added nothing on the victim.
+        if got != null then return null
+        la = globals.lastAccess
+        if la != null and la isa map and la.hasIndex("ip") and la.ip == localIp then return null
         print("  <color=#FFAA00>  the victim " + localIp + " is deeper than this one pivot (" + pip + ") reaches - no route found. NOT touching " + pip + ".</color>")
     end if
     return null
