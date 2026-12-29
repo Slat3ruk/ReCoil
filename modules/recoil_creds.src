@@ -80,7 +80,14 @@ doCreds = function(pubIp, localIp, wantUser)
     tgt = pubIp
     if localIp != "" then tgt = localIp + " behind " + pubIp
     print("<color=#55FFFF>ReCoil creds @ " + tgt + "</color>")
-    acc = getAccess(pubIp, localIp)
+    shownIp = localIp
+    if shownIp == "" then shownIp = pubIp
+    // FRONT-DOOR CACHE (v2.44): on a repeat visit to a target we've already cracked,
+    // replay the saved winning lever FIRST and skip the full direct+bounce sweep when
+    // it still reads passwd. Only falls through to the full getAccess when there's no
+    // cached lever or the replay doesn't re-establish a passwd read.
+    acc = credsCachedAccess(pubIp, shownIp)
+    if acc == null then acc = getAccess(pubIp, localIp)
     if acc.ok == 0 then
         print("  <color=#FF5555>" + acc.msg + "</color>")
         return
@@ -88,8 +95,6 @@ doCreds = function(pubIp, localIp, wantUser)
     if skippedVulns > 0 then
         print("  <color=#888888>(left " + skippedVulns + " firewall/password-changing vuln(s) unfired - they'd only alter the victim)</color>")
     end if
-    shownIp = localIp
-    if shownIp == "" then shownIp = pubIp
     // Capture the forwarded/known ports getAccess discovered, so they persist to the
     // route and intel can show them (instead of "no scan recorded") even with no live
     // session. Keep the victim's own forwarded ports (or all, when no localIp).
