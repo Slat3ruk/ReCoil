@@ -58,7 +58,7 @@
 //  rights, no shell/SSH needed.
 // =====================================================================
 
-RECOIL_VERSION = "2.8"
+RECOIL_VERSION = "2.9"
 
 // ---------- command-line arguments (handled BEFORE loading libs) ----------
 arg0 = ""
@@ -113,6 +113,7 @@ lastShell = null     // a shell object landed by exploit/creds
 lastShellIp = ""
 lastAccess = null    // {kind, val, ip} of the last machine we gained access to
 skippedVulns = 0     // count of harmful (firewall/password) vulns left unfired
+DIAG = false         // when true, creds prints what each exploit returns (debug)
 
 // ---------- route database (persisted on OUR machine) ----------------
 // Burt wants ReCoil to REMEMBER routes between runs so a machine can be
@@ -525,6 +526,45 @@ canReadPasswdFile = function(fileHandle)
     return true
 end function
 
+// Diagnostic: when 'diag' is on, print exactly what one exploit handed back -
+// its type, and (for a computer/shell) its local_ip + whether it reads passwd,
+// or (for a file handle) whether the walk to /etc/passwd works. One creds run
+// then shows precisely what each vuln (e.g. the port-3306 root result) returns,
+// so we can see why a root result is or isn't usable. Fires no extra exploit -
+// it only inspects the result already in hand.
+diagResult = function(mode, zone, res, rt, localIp)
+    if not globals.DIAG then return
+    info = ""
+    if rt == "computer" or rt == "shell" then
+        dc = resultComputer(res, rt)
+        if dc == null then
+            info = "(no computer object)"
+        else
+            lip = "?"
+            if dc.hasIndex("local_ip") then lip = dc.local_ip
+            rd = "no"
+            if canReadPasswd(dc) then rd = "YES"
+            match = "mismatch"
+            if localIp == "" or lip == localIp then match = "match"
+            info = "local_ip=" + lip + " (" + match + ") reads_passwd=" + rd
+        end if
+    else if rt == "file" then
+        pf = fileResolve(res, "/etc/passwd")
+        if pf == null then
+            info = "passwd walk FAILED (can't resolve /etc/passwd from this handle)"
+        else
+            rb = "?"
+            if pf isa map and pf.hasIndex("is_binary") then rb = "" + pf.is_binary
+            rp = "?"
+            if pf isa map and pf.hasIndex("has_permission") then rp = "" + pf.has_permission("r")
+            info = "passwd walk OK, is_binary=" + rb + " read_perm=" + rp
+        end if
+    else
+        info = "" + res
+    end if
+    print("  <color=#8899FF>[diag] " + mode + " vuln '" + zone + "' -> type=" + rt + "  " + info + "</color>")
+end function
+
 // Open a file at any path using whatever access we hold (computer/shell File,
 // or navigation from a file handle).
 accFile = function(acc, path)
@@ -542,6 +582,7 @@ end function
 tryLibForVictim = function(mlib, localIp, mode)
     fallback = null
     fileAcc = null
+    unver = null       // reads passwd but local_ip didn't match (root on an unverified box)
     for pr in scanPairs(mlib)
         if mode == "bounce" then
             res = mlib.overflow(pr.addr, pr.zone, localIp)
@@ -549,6 +590,7 @@ tryLibForVictim = function(mlib, localIp, mode)
             res = mlib.overflow(pr.addr, pr.zone)
         end if
         rt = typeof(res)
+        diagResult(mode, pr.zone, res, rt, localIp)
         if rt == "file" then
             // A file/folder handle - can't check local_ip (a file has none), so
             // it's preferred only below a verified computer/shell. If it can read
@@ -560,24 +602,32 @@ tryLibForVictim = function(mlib, localIp, mode)
         end if
         if rt != "shell" and rt != "computer" then continue
         comp = resultComputer(res, rt)
-        if localIp != "" then
-            if comp == null then continue
-            if comp.local_ip != localIp then continue   // wrong machine
-        end if
+        if comp == null then continue
+        verified = (localIp == "" or comp.local_ip == localIp)
         if canReadPasswd(comp) then
-            return {"kind": rt, "val": res, "readable": true}
-        end if
-        // remember the best non-reading handle (prefer a shell over a computer)
-        if comp != null then
-            if fallback == null then
-                fallback = {"kind": rt, "val": res, "readable": false}
-            else if rt == "shell" and fallback.kind != "shell" then
-                fallback = {"kind": rt, "val": res, "readable": false}
+            // A handle that can READ /etc/passwd is what creds needs. If it's the
+            // verified machine, take it outright. If it reads passwd but reports a
+            // different local_ip (e.g. a root priv-esc that hands back a different
+            // computer object), DON'T throw the root access away - keep it as
+            // machine-unverified access (the deciphered users are then the check).
+            if verified then return {"kind": rt, "val": res, "readable": true}
+            if unver == null then unver = {"kind": rt, "val": res, "readable": true, "unverified": true}
+        else
+            // a limited (non-reading) handle - only trust it as a fallback when
+            // it's the verified machine (an unverified one may be the router).
+            if verified then
+                if fallback == null then
+                    fallback = {"kind": rt, "val": res, "readable": false}
+                else if rt == "shell" and fallback.kind != "shell" then
+                    fallback = {"kind": rt, "val": res, "readable": false}
+                end if
             end if
         end if
     end for
-    // A readable file handle beats a limited (non-reading) computer/shell.
+    // Order: a readable file handle (an actual "Privileges" result) first, then a
+    // passwd-reading but unverified computer/shell, then a limited handle.
     if fileAcc != null then return fileAcc
+    if unver != null then return unver
     return fallback
 end function
 
@@ -635,7 +685,9 @@ getAccess = function(pubIp, localIp)
         if r == null then continue
         if r.readable then
             print("  <color=#55FF55>" + label + " gave full read access (" + r.kind + ")</color>")
-            return {"ok": 1, "kind": r.kind, "val": r.val, "readable": true, "via": label}
+            r.ok = 1
+            r.via = label
+            return r
         end if
         if best == null then
             r.via = label
@@ -670,7 +722,9 @@ getAccess = function(pubIp, localIp)
         if r == null then continue
         if r.readable then
             print("  <color=#55FF55>bounce via " + bl.via + " reached " + localIp + " with read access (" + r.kind + ")</color>")
-            return {"ok": 1, "kind": r.kind, "val": r.val, "readable": true, "via": bl.via + " (bounce)"}
+            r.ok = 1
+            r.via = bl.via + " (bounce)"
+            return r
         end if
         if best == null then
             r.via = bl.via + " (bounce)"
@@ -788,6 +842,10 @@ doCreds = function(pubIp, localIp, wantUser)
     if acc.kind == "file" then
         print("  <color=#55FF55>got a privileged file handle (often root) - reading the filesystem through it.</color>")
         print("  <color=#888888>(a file has no local_ip, so this isn't machine-verified; the users below are the check)</color>")
+    end if
+    if acc.hasIndex("unverified") and acc.unverified then
+        print("  <color=#55FF55>got root/privileged access that can read /etc/passwd (via priv-esc).</color>")
+        print("  <color=#888888>(this handle reports a different local_ip, so it isn't machine-verified; the users below are the check)</color>")
     end if
     // getAccess already tried EVERY vuln and entry service for one that can read
     // /etc/passwd. If none could, we hold only a limited login (e.g. guest).
@@ -1239,6 +1297,8 @@ while true
         print("  map <ip>                      recon the LAN behind a public IP")
         print("  creds <pubIp> <localIp> [user]  exploit the right machine (bounces")
         print("                                through the LAN) -> decipher (window)")
+        print("        add 'diag' to print what each exploit returns, e.g.")
+        print("        creds <pubIp> <localIp> diag  (debug a 'needs root' result)")
         print("  exploit <ip> [localIp]        land a shell and report")
         print("  clean [pubIp] [localIp]       show + wipe /var/system.log on the")
         print("                                target (no args = last target)")
@@ -1279,8 +1339,9 @@ while true
             printScan(targetIp, scanRows)
         end if
     else if cmd == "creds" then
+        globals.DIAG = (line.lower.indexOf(" diag") != null)
         if tok.len < 2 then
-            print("usage: creds <pubIp> <localIp> [user]   (or: creds <ip> [user], or creds #N from 'routes')")
+            print("usage: creds <pubIp> <localIp> [user] [diag]   (or: creds <ip> [user], or creds #N from 'routes')")
         else
             ridx = asRouteIndex(tok[1])
             if ridx > 0 then
@@ -1303,6 +1364,7 @@ while true
                         wu = tok[2]
                     end if
                 end if
+                if wu.lower == "diag" then wu = ""   // 'diag' is the debug flag, not a username
                 doCreds(pub, lip, wu)
             end if
         end if
