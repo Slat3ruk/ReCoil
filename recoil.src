@@ -58,7 +58,7 @@
 //  rights, no shell/SSH needed.
 // =====================================================================
 
-RECOIL_VERSION = "2.25"
+RECOIL_VERSION = "2.26"
 
 // ---------- command-line arguments (handled BEFORE loading libs) ----------
 arg0 = ""
@@ -2209,6 +2209,16 @@ argProbe = function(pubIp, localIp)
     end if
     print("<color=#55FFFF>  optArg route-in probe</color> - the *-arg vulns take an argument; computer exploits want the target LAN IP. Firing them with " + localIp + " ...")
     libs = []
+    // VICTIM's own libs FIRST: these share zone labels with the foothold's forwarded
+    // libs, and we fire each zone only once (dedup). Putting the inside/victim libs
+    // ahead means a shared computer-exploit fires on the VICTIM's vantage, not the
+    // foothold's - so it has a chance to land on the victim, not 192.168.1.2.
+    if globals.lastMetaInside != null then
+        for num in [0, 22, 21, 80, 3306, 25, 443, 23]
+            s = globals.lastMetaInside.net_use(localIp, num)
+            if s != null and s.dump_lib != null then libs.push({"m": s.dump_lib, "src": "inside:" + num})
+        end for
+    end if
     router = get_router(pubIp)
     if router != null then
         s0 = metax.net_use(pubIp, 0)
@@ -2221,12 +2231,6 @@ argProbe = function(pubIp, localIp)
                 if s != null and s.dump_lib != null then libs.push({"m": s.dump_lib, "src": "svc:" + port_number(p)})
             end for
         end if
-    end if
-    if globals.lastMetaInside != null then
-        for num in [0, 22, 21, 80, 3306, 25, 443, 23]
-            s = globals.lastMetaInside.net_use(localIp, num)
-            if s != null and s.dump_lib != null then libs.push({"m": s.dump_lib, "src": "inside:" + num})
-        end for
     end if
     budget = ARG_BUDGET
     tried = 0
@@ -2742,7 +2746,8 @@ setpassConfirm = function(user, victim, pass)
     end while
 end function
 
-doSetpass = function(pubIp, localIp, password)
+doSetpass = function(pubIp, localIp, password, manualUser)
+    if manualUser == null then manualUser = ""
     if password == "" then password = SETPASS_DEFAULT
     tgt = localIp
     if tgt == "" then tgt = pubIp
@@ -2798,6 +2803,86 @@ doSetpass = function(pubIp, localIp, password)
     end if
     if libs.len == 0 then
         print("  <color=#FFAA00>  no libs reachable on the victim or the foothold - can't probe for a reset vuln.</color>")
+        return
+    end if
+
+    // TOPOLOGY report (hypothesis B): which of the victim's OWN ports are reachable
+    // from this one-hop pivot? If any show, the victim is one hop away and a reset on
+    // its own lib reaches it. If none, it's a subnet deeper (behind a second gateway)
+    // and we'd need a second pivot hop - reported, not built yet.
+    vports = []
+    for L in libs
+        if L.onVictim then vports.push(L.src)
+    end for
+    if vports.len > 0 then
+        print("  <color=#55FF55>  topology: victim " + localIp + " is reachable from this pivot (one hop) on " + previewNames(vports) + " - a reset on its own lib can land here.</color>")
+    else
+        print("  <color=#FFAA00>  topology: the victim exposes NO reachable port from this one-hop pivot (all 'Port not found'). 10.0.21.x is likely a subnet DEEPER than the foothold's 192.168.1.x - reaching it would need a SECOND pivot hop (anchor on the inner gateway, then net_use from there). Reporting this; the two-hop pivot isn't built yet.</color>")
+    end if
+
+    // MANUAL mode (Burt reads the reset username off-screen - needed because
+    // user_input() line-capture returns empty on 0.9.7449). Fire the victim's OWN
+    // vulns with the password (a reset sets this user; a computer-exploit harmlessly
+    // rejects the non-IP arg), then log in as the named user and verify local_ip.
+    if manualUser != "" then
+        victimLibs = []
+        for L in libs
+            if L.onVictim then victimLibs.push(L)
+        end for
+        if victimLibs.len == 0 then
+            print("  <color=#FFAA00>  can't reset '" + manualUser + "' on " + localIp + " - no victim lib is reachable from here (see topology above). Needs the second hop.</color>")
+            return
+        end if
+        print("  <color=#FFAA00>  manual reset: will inject '" + password + "' for user '" + manualUser + "' on " + localIp + " (firing the victim's own vulns, then logging in).</color>")
+        choice = setpassConfirm(manualUser, localIp, password)
+        if choice == "nowin" then
+            print("  <color=#FF5555>  couldn't open a confirm window. Aborting - won't change an account unconfirmed.</color>")
+            return
+        end if
+        if choice != "go" then
+            print("  <color=#888888>  cancelled - no password was changed.</color>")
+            return
+        end if
+        base = get_shell
+        if footShell != null then base = footShell   // from inside the LAN reaches a deep victim
+        landed = null
+        mbudget = SETPASS_BUDGET
+        for L in victimLibs
+            if landed != null then break
+            for pr in scanPairs(L.m)
+                if mbudget <= 0 or landed != null then break
+                mbudget = mbudget - 1
+                r = L.m.overflow(pr.addr, pr.zone, password)   // attempt the reset
+                print("  <color=#666666>    fired '" + pr.zone + "' [" + L.src + "] with the password (ret " + typeof(r) + ") - trying login ...</color>")
+                for svc in [{"p": 21, "s": "ftp"}, {"p": 22, "s": "ssh"}]
+                    sh = base.connect_service(localIp, svc.p, manualUser, password, svc.s)
+                    ty = typeof(sh)
+                    tyl = ty.lower
+                    if tyl == "shell" or tyl == "ftpshell" then
+                        hc = sh.host_computer
+                        ip = "?"
+                        if hc != null then ip = hc.local_ip
+                        print("  <color=#888888>      " + svc.s + ":" + svc.p + " => " + ty + " on " + ip + " " + matchTag(ip, localIp) + "</color>")
+                        if hc != null and ip == localIp then
+                            landed = {"kind": "shell", "val": sh, "ip": ip}
+                            break
+                        end if
+                    end if
+                end for
+            end for
+        end for
+        if landed == null then
+            print("  <color=#FFAA00>  no verified login as '" + manualUser + "' landed on " + localIp + " (the reset vuln may not have been among those fired, the username may differ, or SSH/FTP is closed to us). Report the run.</color>")
+            return
+        end if
+        globals.lastAccess = landed
+        globals.lastShell = landed.val
+        globals.lastShellIp = localIp
+        mpriv = resolvePriv(landed)
+        nextStep = "Now 'creds " + pubIp + " " + localIp + "' to read passwd"
+        if mpriv == "root" then nextStep = nextStep + ", or 'nuke' (that login is root)"
+        print("  <color=#55FF55>  ROUTE IN: verified login as '" + manualUser + "' on " + localIp + " (priv " + mpriv + ") - stashed as lastAccess. " + nextStep + ".</color>")
+        upsertRoute(pubIp, localIp, "setpass", [], "needs_clean", {"type": "creds"})
         return
     end if
 
@@ -2972,6 +3057,9 @@ while true
         print("  setpass <pubIp> <localIp> [pw]  shell-less victim: inject a password into")
         print("                                a reset vuln on the victim, then log in (1-click")
         print("                                confirm; default pw " + SETPASS_DEFAULT + ")")
+        print("  setpass <pub> <local> <user> <pw>  MANUAL: when you can READ the reset's")
+        print("                                'user X' on screen, pass X - resets that user")
+        print("                                and logs in (capture is unreliable this build)")
         print("  routes [clear]                list saved routes (remembered across")
         print("                                runs); 'routes clear yes' empties them")
         print("  creds #N / clean #N / root #N recall saved route N from 'routes'")
@@ -3173,17 +3261,23 @@ while true
                     print("<color=#FF5555>no route #" + ridx + " - type 'routes' to see them.</color>")
                 else
                     print("<color=#888888>route #" + ridx + ": " + r.pub + " -> " + r.local + "</color>")
-                    doSetpass(r.pub, r.local, "")
+                    doSetpass(r.pub, r.local, "", "")
                 end if
             else
                 spub = tok[1]
                 slip = ""
                 spw = ""
+                suser = ""
                 if tok.len >= 3 and is_valid_ip(tok[2]) == 1 then
                     slip = tok[2]
-                    if tok.len >= 4 then spw = tok[3]
+                    if tok.len >= 5 then
+                        suser = tok[3]   // manual mode: <user> <newpass>
+                        spw = tok[4]
+                    else if tok.len == 4 then
+                        spw = tok[3]     // auto mode with a custom password
+                    end if
                 end if
-                doSetpass(spub, slip, spw)
+                doSetpass(spub, slip, spw, suser)
             end if
         end if
     else if cmd == "routes" then
