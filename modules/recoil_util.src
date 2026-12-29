@@ -8,11 +8,6 @@ pad = function(s, n)
     return s
 end function
 
-isErr = function(v)
-    // treat a returned string from an action API as an error/message
-    return typeof(v) == "string"
-end function
-
 // first token of a "service version" string, and the rest
 splitFirst = function(s)
     sp = s.indexOf(" ")

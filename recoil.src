@@ -51,14 +51,9 @@
 //  reference and is NEW to this toolkit - test on your build; the in-game
 //  manual is ground truth. scan/ports use already-proven APIs.
 //
-//  v2.7: creds no longer fires firewall/password-changing vulns (they only
-//  alter the victim). It also uses a privileged FILE/FOLDER handle when an
-//  overflow returns one ("Privileges obtained from user: root") - navigating
-//  from it to read /etc/passwd and wipe /var/system.log with that handle's
-//  rights, no shell/SSH needed.
 // =====================================================================
 
-RECOIL_VERSION = "2.29"
+RECOIL_VERSION = "2.30"
 
 // ---------- command-line arguments (handled BEFORE loading libs) ----------
 arg0 = ""
