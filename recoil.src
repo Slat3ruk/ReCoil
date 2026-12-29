@@ -53,7 +53,7 @@
 //
 // =====================================================================
 
-RECOIL_VERSION = "2.60"
+RECOIL_VERSION = "2.61"
 
 // ---------- command-line arguments (handled BEFORE loading libs) ----------
 arg0 = ""
@@ -132,6 +132,7 @@ lastShell = null     // a shell object landed by exploit/creds
 lastShellIp = ""
 lastAccess = null    // {kind, val, ip} of the last machine we gained access to
 victimRead = null    // {kind, val, ip} best PASSWD-READING handle found on the victim (kept aside from lastAccess, which may be a shell for `term` that can't read); creds uses this to read /etc/passwd
+unverifFile = null   // {acc, ip, priv} best reads_passwd FILE handle from the inside-probe, fired AT the victim LAN IP but with NO local_ip to machine-verify. READ-ONLY passwd source only (never written through); root reads root's password off it then VERIFIES via the ssh-login lever (v2.59). ip = the TARGETED victim (for staleness guard)
 credPorts = []       // scan-style rows {num, service, version, closed, lanip} for the ports getAccess discovered - persisted to the route so intel shows them
 skippedVulns = 0     // count of harmful (firewall/password) vulns left unfired
 skippedDetail = []   // {zone, desc, why} of vulns we chose NOT to fire (so we can SHOW them as a clue)

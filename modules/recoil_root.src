@@ -83,6 +83,33 @@ rootPasswordFor = function(pubIp, localIp)
     return ""
 end function
 
+// Root-unlock lever (v2.61): recover root's password from the UNVERIFIABLE file
+// handle the inside-probe kept (reads_passwd, fired AT the victim LAN IP but with no
+// local_ip to machine-verify). READ-ONLY: we only read /etc/passwd off it; we NEVER
+// write through it. The recovered password is only ever fed to loginShellWith, which
+// VERIFIES local_ip == victim on the shell it returns - so a password from the wrong
+// box simply can't produce a victim-verified shell, and no wrong-box action is taken.
+// Returns root's deciphered password, or "" when there's no usable unverified handle
+// for THIS victim.
+rootPassFromUnverif = function(localIp)
+    if crypto == null then return ""
+    uf = globals.unverifFile
+    if uf == null or not (uf isa map) then return ""
+    if not uf.hasIndex("ip") or uf.ip != localIp then return ""
+    if not uf.hasIndex("acc") or uf.acc == null then return ""
+    pf = accFile(uf.acc, "/etc/passwd")
+    if pf == null then return ""
+    content = pf.get_content
+    if content == null or typeof(content) != "string" then return ""
+    for e in parsePasswd(content)
+        if e.user == "root" then
+            pw = crypto.decipher(e.hash)
+            if typeof(pw) == "string" and pw != "" then return pw
+        end if
+    end for
+    return ""
+end function
+
 // ---------- SHARED credentialed-login shell lever (v2.59) --------------
 // An overflow is NOT the only way to a shell: a legit SSH/FTP login with a
 // password we can recover ALSO returns one, originated from the PLAYER'S OWN
@@ -228,6 +255,20 @@ doRoot = function(pubIp, localIp)
     print("<color=#55FFFF>ReCoil root @ " + tgt + "</color>  (escalate via root's own SSH)")
     // 1) root's password
     rootPass = rootPasswordFor(pubIp, localIp)
+    if rootPass == "" then
+        // Root-unlock lever (v2.61): the inside-probe may have kept an UNVERIFIABLE
+        // reads_passwd file handle on this victim (no local_ip to verify). Read root's
+        // password off it READ-ONLY (never written through); the ssh-login below is the
+        // machine-verify gate, so a wrong-box password can't land on the wrong machine.
+        if localIp != "" then
+            upw = rootPassFromUnverif(localIp)
+            if upw != "" then
+                print("  <color=#FFAA00>no machine-verified login here, but the inside-probe kept a passwd-reading handle on " + localIp + " that can't be machine-verified (a file handle has no local_ip).</color>")
+                print("  <color=#FFAA00>reading root's password off it READ-ONLY to try a verified ssh login - nothing is written through this handle.</color>")
+                rootPass = upw
+            end if
+        end if
+    end if
     if rootPass == "" then
         print("  <color=#FF5555>No root password yet - run 'creds " + pubIp + " " + localIp + "' first (needs a passwd-readable login).</color>")
         return

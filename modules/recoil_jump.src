@@ -742,6 +742,8 @@ argProbe = function(pubIp, localIp, insideOnly)
     bestRead = null     // best PASSWD-READING victim handle (reads_passwd=1) - for creds, regardless of kind
     bestReadSrc = ""
     bestReadZone = ""
+    bestFile = null     // best reads_passwd FILE handle (no local_ip - unverifiable machine). Kept as a READ-ONLY passwd source for the root-unlock lever (prefer a root-priv one). Never written through.
+    bestFilePriv = ""
     pivotScore = -1     // best INTERMEDIATE shell on the victim's OWN subnet (a multi-hop pivot)
     pivotIp = ""
     seenZone = {}
@@ -798,14 +800,29 @@ argProbe = function(pubIp, localIp, insideOnly)
                         end if
                     end if
                 else
-                    // file handle: no local_ip to check against the victim
+                    // file handle: no local_ip to check against the victim. It was
+                    // fired AT the victim LAN IP from inside its subnet, so it is a
+                    // CANDIDATE victim passwd source - but unverifiable, so keep it
+                    // ONLY as a read-only passwd source (prefer a root-priv one) for
+                    // the root-unlock lever, never as stashable access.
                     unverifHits = unverifHits + 1
+                    if info.readsPasswd then
+                        fpriv = resolvePriv(info.acc)
+                        if bestFile == null or (fpriv == "root" and bestFilePriv != "root") then
+                            bestFile = info.acc
+                            bestFilePriv = fpriv
+                        end if
+                    end if
                 end if
             end if
         end for
     end for
     final = best
     if bestRead != null then globals.victimRead = bestRead
+    // a reads_passwd file handle (unverifiable machine) - kept as a read-only passwd
+    // source for the root-unlock lever, tagged with the TARGETED victim IP. Only set
+    // when we actually have one, so the two-pass probe never wipes an earlier find.
+    if bestFile != null then globals.unverifFile = {"acc": bestFile, "ip": localIp, "priv": bestFilePriv}
     // cache the winning lever (prefer the passwd-reading one creds replays; else the
     // best handle for a `go` re-entry). port parsed from the lib src tag.
     if bestRead != null then
@@ -853,6 +870,7 @@ credsInsideProbe = function(pubIp, localIp)
     globals.lastMetaInside = null
     globals.pivotShell = null
     globals.pivotHold = null   // rebuilt below if a multi-hop pivot is anchored
+    globals.unverifFile = null // fresh: an unverifiable passwd-reading file handle from THIS probe only
     footShell = getFootholdShell(pubIp)
     if footShell != null then
         fhc = footShell.host_computer
