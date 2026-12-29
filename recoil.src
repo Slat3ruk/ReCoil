@@ -58,7 +58,7 @@
 //  rights, no shell/SSH needed.
 // =====================================================================
 
-RECOIL_VERSION = "2.18"
+RECOIL_VERSION = "2.19"
 
 // ---------- command-line arguments (handled BEFORE loading libs) ----------
 arg0 = ""
@@ -1281,19 +1281,34 @@ getVictimShell = function(pubIp, localIp)
         if s != null and s.dump_lib != null then libs.push(s.dump_lib)
     end for
     globals.overflowBudget = OVERFLOW_BUDGET   // same stability cap as creds
+    t = newTally("direct")
     for mlib in libs
+        t.libs = t.libs + 1
         for pr in scanPairs(mlib)
-            if globals.overflowBudget <= 0 then return null
-            if globals.firedNums.hasIndex(pr.zone) then continue
+            t.found = t.found + 1
+            if globals.overflowBudget <= 0 then
+                t.skipBudget = t.skipBudget + 1
+                continue
+            end if
+            if globals.firedNums.hasIndex(pr.zone) then
+                t.skipFired = t.skipFired + 1
+                continue
+            end if
             globals.overflowBudget = globals.overflowBudget - 1
+            t.fired = t.fired + 1
             res = mlib.overflow(pr.addr, pr.zone, localIp)
+            tallyRes(t, res)
             if typeof(res) == "number" then globals.firedNums[pr.zone] = 1
             if typeof(res) == "shell" then
                 hc = res.host_computer
-                if hc != null and (localIp == "" or hc.local_ip == localIp) then return res
+                if hc != null and (localIp == "" or hc.local_ip == localIp) then
+                    printTally(t)
+                    return res
+                end if
             end if
         end for
     end for
+    printTally(t)
     return null
 end function
 
@@ -1856,6 +1871,30 @@ doJumpResult = function(content, localIp, pubIp, wantUser)
 end function
 
 // ---------- deep pivot (computer-only victim) ------------------------
+// Per-stage vuln tally so a "dead end" is PROVEN, not assumed: how many libs we
+// scanned, vulns found, how many we fired vs skipped (and why), and what each
+// fired overflow returned. Printed as one grey line at the end of each stage.
+newTally = function(stage)
+    return {"stage": stage, "libs": 0, "found": 0, "fired": 0, "skipFired": 0, "skipBudget": 0, "shell": 0, "comp": 0, "file": 0, "num": 0, "other": 0}
+end function
+tallyRes = function(t, res)
+    ty = typeof(res)
+    if ty == "shell" then
+        t.shell = t.shell + 1
+    else if ty == "computer" then
+        t.comp = t.comp + 1
+    else if ty == "file" then
+        t.file = t.file + 1
+    else if ty == "number" then
+        t.num = t.num + 1
+    else
+        t.other = t.other + 1
+    end if
+end function
+printTally = function(t)
+    print("  <color=#888888>  [" + t.stage + "] libs=" + t.libs + " vulns=" + t.found + " fired=" + t.fired + " skipped=" + (t.skipFired + t.skipBudget) + " (already-fired " + t.skipFired + ", budget " + t.skipBudget + ") -> shell " + t.shell + " / computer " + t.comp + " / file " + t.file + " / number " + t.num + "</color>")
+end function
+
 // When no bounced overflow returns a SHELL on the victim (it only hands back
 // guest computer/file handles), we can't scp+build+launch the exploit there.
 // 5hell's route: get a shell on the FOOTHOLD (the forwarding machine, directly
@@ -1867,25 +1906,52 @@ end function
 // (no bounce 3rd-arg, so the hit lands on the forwarding machine, not the victim).
 getFootholdShell = function(pubIp)
     router = get_router(pubIp)
-    if router == null then return null
-    ports = used_ports(router)
-    if ports == null or typeof(ports) != "list" then return null
+    if router == null then
+        print("  <color=#888888>  [foothold] no router for " + pubIp + " - can't reach any forwarding machine.</color>")
+        return null
+    end if
+    t = newTally("foothold")
     globals.overflowBudget = OVERFLOW_BUDGET
-    for p in ports
-        if p.is_closed then continue
-        sess = metax.net_use(pubIp, port_number(p))
+    // Try the router/gateway ITSELF first (port 0 = kernel_router lib): a router
+    // shell is the ideal in-LAN anchor, and it's where the bounce zones live.
+    // Then each forwarded service (overflow DIRECT, no 3rd arg, so the hit lands
+    // on the forwarding machine, not the victim).
+    tryPorts = [0]
+    ports = used_ports(router)
+    if ports != null and typeof(ports) == "list" then
+        for p in ports
+            if not p.is_closed then tryPorts.push(port_number(p))
+        end for
+    end if
+    for num in tryPorts
+        if globals.overflowBudget <= 0 then break
+        sess = metax.net_use(pubIp, num)
         if sess == null then continue
         mlib = sess.dump_lib
         if mlib == null then continue
+        t.libs = t.libs + 1
         for pr in scanPairs(mlib)
-            if globals.overflowBudget <= 0 then return null
-            if globals.firedNums.hasIndex(pr.zone) then continue
+            t.found = t.found + 1
+            if globals.overflowBudget <= 0 then
+                t.skipBudget = t.skipBudget + 1
+                continue
+            end if
+            if globals.firedNums.hasIndex(pr.zone) then
+                t.skipFired = t.skipFired + 1
+                continue
+            end if
             globals.overflowBudget = globals.overflowBudget - 1
+            t.fired = t.fired + 1
             res = mlib.overflow(pr.addr, pr.zone)
+            tallyRes(t, res)
             if typeof(res) == "number" then globals.firedNums[pr.zone] = 1
-            if typeof(res) == "shell" then return res
+            if typeof(res) == "shell" then
+                printTally(t)
+                return res
+            end if
         end for
     end for
+    printTally(t)
     return null
 end function
 
@@ -1933,23 +1999,39 @@ end function
 // (real ports, not just forwarded) and overflow for a SHELL on the victim.
 getVictimShellInside = function(metaInside, victimIp)
     globals.overflowBudget = OVERFLOW_BUDGET
+    t = newTally("inside")
     for num in [0, 22, 21, 80, 3306, 25, 443, 23, 8080]
+        if globals.overflowBudget <= 0 then break
         sess = metaInside.net_use(victimIp, num)
         if sess == null then continue
         mlib = sess.dump_lib
         if mlib == null then continue
+        t.libs = t.libs + 1
         for pr in scanPairs(mlib)
-            if globals.overflowBudget <= 0 then return null
-            if globals.firedNums.hasIndex(pr.zone) then continue
+            t.found = t.found + 1
+            if globals.overflowBudget <= 0 then
+                t.skipBudget = t.skipBudget + 1
+                continue
+            end if
+            if globals.firedNums.hasIndex(pr.zone) then
+                t.skipFired = t.skipFired + 1
+                continue
+            end if
             globals.overflowBudget = globals.overflowBudget - 1
+            t.fired = t.fired + 1
             res = mlib.overflow(pr.addr, pr.zone)
+            tallyRes(t, res)
             if typeof(res) == "number" then globals.firedNums[pr.zone] = 1
             if typeof(res) == "shell" then
                 hc = res.host_computer
-                if hc != null and hc.local_ip == victimIp then return res
+                if hc != null and hc.local_ip == victimIp then
+                    printTally(t)
+                    return res
+                end if
             end if
         end for
     end for
+    printTally(t)
     // fallback: the victim may run SSH/FTP with a password-less guest
     for svc in [{"p": 22, "s": "ssh"}, {"p": 21, "s": "ftp"}]
         gs = get_shell.connect_service(victimIp, svc.p, "guest", "", svc.s)
@@ -1968,7 +2050,7 @@ end function
 deepPivotShell = function(pubIp, localIp)
     footShell = getFootholdShell(pubIp)
     if footShell == null then
-        print("  <color=#FFAA00>  deep pivot: no SHELL on the foothold either - the forwarded services gave no shell-returning vuln. Dead end for the local-exploit route here.</color>")
+        print("  <color=#FFAA00>  deep pivot: no SHELL on the foothold either - the router and forwarded services gave no shell-returning vuln (see the [foothold] counts above). Dead end for the local-exploit route here.</color>")
         return null
     end if
     fhc = footShell.host_computer
