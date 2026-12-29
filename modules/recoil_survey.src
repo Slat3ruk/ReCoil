@@ -1,0 +1,130 @@
+
+// ---------- vuln scanner / survey (recon only) ----------------------------
+// `survey <N>` (also `scan random <N>`): generate up to N random in-game PUBLIC IPs,
+// and for each reachable one enumerate its open services + VERSIONS (port_info) and
+// RECON-scan each service lib (net_use + dump_lib + metax.scan/scan_address) to see
+// what vulns it carries and WHAT THEY REQUIRE (a no-arg vuln / a `*` arg vuln / a
+// firewall or password-change vuln). Writes it all into the exploit-DB as RECON rows
+// (recoil_exploitdb, mode "" = sighting, not a way-in). This populates the cross-target
+// catalogue so the cracker can later swap to a known service+version.
+//   RECON ONLY: it reads service/version and IDENTIFIES vulns (scan/scan_address). It
+//   does NOT fire overflow, does NOT read /etc/passwd, does NOT break into the boxes.
+//   A sighting becomes a usable way-in only when ReCoil actually cracks that
+//   service+version through creds/getAccess later.
+
+randPubIp = function()
+    tries = 0
+    while tries < 200
+        tries = tries + 1
+        ip = floor(rnd * 223 + 1) + "." + floor(rnd * 256) + "." + floor(rnd * 256) + "." + floor(rnd * 256)
+        if is_valid_ip(ip) == 1 and is_lan_ip(ip) == 0 then return ip
+    end while
+    return null
+end function
+
+// Classify one service lib's vulns WITHOUT firing anything. Returns a tally.
+surveyLib = function(mlib)
+    t = {"total": 0, "plain": 0, "arg": 0, "fw": 0, "pw": 0}
+    addrs = metax.scan(mlib)
+    if addrs == null or typeof(addrs) != "list" then return t
+    for addr in addrs
+        sa = metax.scan_address(mlib, addr)
+        if sa == null or typeof(sa) != "string" then continue
+        for seg in sa.split("Unsafe check: ")
+            ls = seg.indexOf("<b>")
+            if ls == null then continue
+            le = seg.indexOf("</b>")
+            if le == null then continue
+            zone = seg[ls + 3:le]
+            if zone == "" then continue
+            t.total = t.total + 1
+            low = seg.lower
+            if low.indexOf("firewall") != null then
+                t.fw = t.fw + 1
+            else if low.indexOf("password") != null then
+                t.pw = t.pw + 1
+            else if seg.indexOf("*") != null then
+                t.arg = t.arg + 1
+            else
+                t.plain = t.plain + 1
+            end if
+        end for
+    end for
+    return t
+end function
+
+// A short requirement label for a lib's vuln tally (what it'd take to crack it).
+surveyReq = function(t)
+    if t.total == 0 then return "no vulns"
+    if t.plain > 0 then return "no-arg vuln"
+    if t.arg > 0 then return "needs-arg"
+    if t.pw > 0 then return "pw-change only"
+    if t.fw > 0 then return "firewall only"
+    return "other"
+end function
+
+doSurvey = function(nArg)
+    n = 5
+    if nArg != null and nArg != "" then
+        n = nArg.to_int
+        if n <= 0 then n = 5
+    end if
+    if n > 50 then n = 50   // bounded - keeps the run quick + stable
+    print("<color=#55FFFF>ReCoil survey</color>  -  recon-scanning up to " + n + " random public target(s).")
+    print("  <color=#888888>RECON ONLY: reads service/version + identifies vulns. No overflow fired, no passwd read, no break-in.</color>")
+    surveyed = 0
+    attempts = 0
+    maxAttempts = n * 40 + 40
+    libsSeen = 0
+    learned = 0
+    rows = loadExploitDB()
+    rowsBefore = rows.len
+    while surveyed < n and attempts < maxAttempts
+        attempts = attempts + 1
+        ip = randPubIp()
+        if ip == null then break
+        router = get_router(ip)
+        if router == null then continue
+        ports = used_ports(router)
+        if ports == null or typeof(ports) != "list" then continue
+        surveyed = surveyed + 1
+        print("  <color=#55FF55>[" + surveyed + "/" + n + "] " + ip + "</color>")
+        openN = 0
+        for p in ports
+            if p.is_closed then continue
+            openN = openN + 1
+            num = port_number(p)
+            svc = "?"
+            ver = ""
+            info = port_info(router, p)
+            if info != null and typeof(info) == "string" then
+                parts = splitFirst(info)
+                svc = parts[0]
+                ver = parts[1]
+            end if
+            req = "unreachable"
+            tag = ""
+            sess = metax.net_use(ip, num)
+            if sess != null then
+                mlib = sess.dump_lib
+                if mlib != null then
+                    t = surveyLib(mlib)
+                    libsSeen = libsSeen + 1
+                    req = surveyReq(t)
+                    tag = "  vulns=" + t.total + " (" + req + ")"
+                end if
+            end if
+            print("      " + pad("" + num, 6) + pad(svc, 14) + pad(ver, 10) + tag)
+            if svc != "?" and svc != "" then
+                edbUpsert(rows, svc, ver, "", "", "", req, "")
+                learned = learned + 1
+            end if
+        end for
+        if openN == 0 then print("      (no open ports)")
+    end while
+    err = saveExploitDB(rows)
+    added = rows.len - rowsBefore
+    print("<color=#55FFFF>survey done.</color>  surveyed " + surveyed + " reachable IP(s) in " + attempts + " attempt(s); recon-scanned " + libsSeen + " service lib(s); recorded " + learned + " service/version sighting(s); " + added + " new exploit-DB row(s).")
+    if err != "" then print("  <color=#FFAA00>(couldn't save the exploit-DB: " + err + ")</color>")
+    print("  <color=#888888>'exploitdb' shows the catalogue. A sighting becomes a way-in once you actually crack that service+version.</color>")
+end function
