@@ -58,7 +58,7 @@
 //  rights, no shell/SSH needed.
 // =====================================================================
 
-RECOIL_VERSION = "2.21"
+RECOIL_VERSION = "2.22"
 
 // ---------- command-line arguments (handled BEFORE loading libs) ----------
 arg0 = ""
@@ -121,6 +121,8 @@ readLines = false    // when true, try to capture the game's printed result line
 OVERFLOW_BUDGET = 10  // max overflow() calls per creds run (too many destabilises the game)
 overflowBudget = 10  // live counter, reset each getAccess
 firedNums = {}       // zones whose overflow returned a NUMBER (firewall/password-reset) - skip re-firing within a run
+lastMetaInside = null // a metaxploit lib anchored on the foothold (inside-LAN vantage), kept for the optArg probe
+ARG_BUDGET = 16      // cap on overflows the optArg route-in probe may fire
 
 // ---------- route database (persisted on OUR machine) ----------------
 // Burt wants ReCoil to REMEMBER routes between runs so a machine can be
@@ -412,9 +414,12 @@ printScan = function(ip, rows)
 end function
 
 // ---------- exploit engine -------------------------------------------
-// Scan one metaLib and return a list of {addr, zone} overflow pairs with no
-// argument requirement (the `*` ones need an arg - skipped for auto-exploit).
-scanPairs = function(mlib)
+// Scan one metaLib and return a list of {addr, zone, desc} overflow pairs.
+// Default = the no-argument vulns (auto-fireable). argMode=true = ONLY the `*`
+// vulns that NEED an optArg (per the API doc: a LAN IP for computer exploits, or a
+// new password for password-change exploits) - used by the optArg route-in probe.
+scanPairs = function(mlib, argMode)
+    if argMode == null then argMode = false
     pairs = []
     addrs = metax.scan(mlib)
     if addrs == null or typeof(addrs) != "list" then return pairs
@@ -431,22 +436,24 @@ scanPairs = function(mlib)
             if zone == "" then continue
             desc = seg[le + 4:].trim   // the vuln's own words after the label (the CLUE)
             if desc.indexOf(char(10)) != null then desc = desc.split(char(10))[0].trim
-            if seg.indexOf("*") != null then   // needs an argument (optArgs) - skip auto-fire, but SHOW it
-                globals.skippedDetail.push({"zone": zone, "desc": desc, "why": "needs an argument (e.g. a user online)"})
+            needsArg = (seg.indexOf("*") != null)   // the `*` = this vuln takes an optArg
+            if needsArg then
+                if argMode then
+                    pairs.push({"addr": addr, "zone": zone, "desc": desc, "needsArg": true})
+                else
+                    // not auto-fired here (no arg), but SHOWN - a computer exploit
+                    // wants the target LAN IP; a password-change wants a new password.
+                    globals.skippedDetail.push({"zone": zone, "desc": desc, "why": "takes an argument - a LAN IP (computer exploit) or a new password"})
+                end if
                 continue
             end if
+            if argMode then continue   // arg-probe only wants the `*` vulns
             // SKIP vulns that only CHANGE the victim without giving us access:
-            // firewall togglers, and password changers/resets. With creds now
-            // trying every vuln, these would otherwise fire - and they're
-            // harmful (a password-reset took our bounce IP as the new password;
-            // a firewall toggle just alters the target). Credential farming
-            // never needs them, so leave them out entirely.
+            // firewall togglers and password changers. Credential farming READS
+            // /etc/passwd through the access we land - it never needs a vuln that
+            // toggles the firewall or writes a password, and those only alter the
+            // target, so leave them out (match by the plain keywords when present).
             low = seg.lower
-            // Credential farming READS /etc/passwd through the access we land - it
-            // never needs a vuln that toggles the firewall or writes a password.
-            // Those only alter the victim (a reset even took our bounce IP as the
-            // new password) and waste overflow budget, so skip ANY that mention
-            // firewall or password outright.
             if low.indexOf("firewall") != null or low.indexOf("password") != null then
                 globals.skippedVulns = globals.skippedVulns + 1
                 globals.skippedDetail.push({"zone": zone, "desc": desc, "why": "firewall/password - only alters the victim"})
@@ -1900,13 +1907,14 @@ printTally = function(t)
     print("  <color=#888888>  [" + t.stage + "] libs=" + t.libs + " vulns=" + t.found + " fired=" + t.fired + " skipped=" + (t.skipFired + t.skipBudget) + " (already-fired " + t.skipFired + ", budget " + t.skipBudget + ") -> shell " + t.shell + " / computer " + t.comp + " / file " + t.file + " / number " + t.num + "</color>")
 end function
 
-// Classify a NUMBER overflow result WITHOUT guessing from the (scrambled) label.
-// Hex (hack.src:106): a direct hit (no 3rd arg) returning 1 = firewall-disable,
-// 0 = password-reset; a bounce (3rd arg set) is ambiguous (firewall OR password).
+// Classify a NUMBER overflow result honestly. Per the API doc, overflow returns a
+// number for firewall / settings / traffic-light / password-change exploits (1=ok,
+// 0=fail), AND a COMPUTER exploit returns 0 when the LAN-IP argument is missing or
+// invalid ("No lan ip indicated"). So a 0 is NOT necessarily a password-reset - it
+// often just means the vuln needed an argument we didn't pass. Don't over-assert.
 classifyNum = function(val, extra)
-    if extra != "" then return "number " + val + " - firewall-disable or password-reset (bounce, can't tell apart)"
-    if val == 1 then return "firewall-disable"
-    if val == 0 then return "password-reset"
+    if val == 1 then return "returned 1 (success flag - firewall/settings/password-set)"
+    if val == 0 then return "returned 0 (failed, or needs an argument - LAN IP / new password)"
     return "number " + val
 end function
 
@@ -2135,6 +2143,7 @@ deepPivotShell = function(pubIp, localIp)
         return null
     end if
     print("  <color=#55FF55>  deep pivot: metaxploit anchored on the foothold - net_use now runs from INSIDE the LAN.</color>")
+    globals.lastMetaInside = metaInside   // keep it for the optArg route-in probe
     vsh = getVictimShellInside(metaInside, localIp)
     if vsh == null then
         print("  <color=#FFAA00>  deep pivot: from inside, net_use to " + localIp + " still found no shell (and guest ssh/ftp didn't connect). This victim exposes no shell to us at all - next lever is a password-reset vuln. Send this over.</color>")
@@ -2144,12 +2153,108 @@ deepPivotShell = function(pubIp, localIp)
     return vsh
 end function
 
+// Classify one optArg-probe result and (if usable) hand back an access handle.
+argResultInfo = function(res, victimIp)
+    ty = typeof(res)
+    if ty == "number" then return {"txt": classifyNum(res, victimIp), "useful": false, "readsPasswd": false, "acc": null}
+    if res == null then return {"txt": "null (no access)", "useful": false, "readsPasswd": false, "acc": null}
+    if ty == "shell" then
+        hc = res.host_computer
+        ip = "?"
+        if hc != null then ip = hc.local_ip
+        rp = (hc != null and canReadPasswd(hc))
+        acc = {"kind": "shell", "val": res, "ip": ip}
+        return {"txt": "SHELL on " + ip + " (reads_passwd=" + rp + ", priv=" + resolvePriv(acc) + ")", "useful": true, "readsPasswd": rp, "acc": acc}
+    end if
+    if ty == "computer" then
+        ip = res.local_ip
+        rp = canReadPasswd(res)
+        acc = {"kind": "computer", "val": res, "ip": ip}
+        return {"txt": "COMPUTER on " + ip + " (reads_passwd=" + rp + ", priv=" + resolvePriv(acc) + ")", "useful": true, "readsPasswd": rp, "acc": acc}
+    end if
+    if ty == "file" then
+        rp = canReadPasswdFile(res)
+        acc = {"kind": "file", "val": res, "ip": ""}
+        return {"txt": "FILE handle (reads_passwd=" + rp + ", priv=" + resolvePriv(acc) + ")", "useful": true, "readsPasswd": rp, "acc": acc}
+    end if
+    return {"txt": ty, "useful": false, "readsPasswd": false, "acc": null}
+end function
+
+// Burt's route-in experiment: the `*`-arg vulns need an optArg; per the API doc a
+// COMPUTER exploit wants the target LAN IP. Fire them with the victim's LAN IP (the
+// foothold's public libs via bounce + the victim's own libs if we anchored inside)
+// and REPORT what each returns - a shell/computer/file here is a way into a victim
+// that exposes no shell. Report-first: stashes the best handle in lastAccess so
+// creds/nuke can reuse it, but does not auto-complete the mission.
+argProbe = function(pubIp, localIp)
+    if localIp == "" then
+        print("  <color=#888888>  optArg probe needs the victim's LAN IP - skipped (none given).</color>")
+        return null
+    end if
+    print("<color=#55FFFF>  optArg route-in probe</color> - the *-arg vulns take an argument; computer exploits want the target LAN IP. Firing them with " + localIp + " ...")
+    libs = []
+    router = get_router(pubIp)
+    if router != null then
+        s0 = metax.net_use(pubIp, 0)
+        if s0 != null and s0.dump_lib != null then libs.push({"m": s0.dump_lib, "src": "router/bounce"})
+        ports = used_ports(router)
+        if ports != null and typeof(ports) == "list" then
+            for p in ports
+                if p.is_closed then continue
+                s = metax.net_use(pubIp, port_number(p))
+                if s != null and s.dump_lib != null then libs.push({"m": s.dump_lib, "src": "svc:" + port_number(p)})
+            end for
+        end if
+    end if
+    if globals.lastMetaInside != null then
+        for num in [0, 22, 21, 80, 3306, 25, 443, 23]
+            s = globals.lastMetaInside.net_use(localIp, num)
+            if s != null and s.dump_lib != null then libs.push({"m": s.dump_lib, "src": "inside:" + num})
+        end for
+    end if
+    budget = ARG_BUDGET
+    tried = 0
+    hits = 0
+    best = null
+    bestReadable = null
+    seenZone = {}
+    for L in libs
+        if budget <= 0 then break
+        for pr in scanPairs(L.m, true)
+            if budget <= 0 then break
+            if seenZone.hasIndex(pr.zone) then continue   // same vuln across libs - fire once
+            seenZone[pr.zone] = 1
+            budget = budget - 1
+            tried = tried + 1
+            res = L.m.overflow(pr.addr, pr.zone, localIp)
+            info = argResultInfo(res, localIp)
+            print("  <color=#888888>    [" + L.src + "] '" + pr.zone + "' + " + localIp + " => " + info.txt + "</color>")
+            if info.useful then
+                hits = hits + 1
+                if best == null then best = info.acc
+                if info.readsPasswd and bestReadable == null then bestReadable = info.acc
+            end if
+        end for
+    end for
+    final = best
+    if bestReadable != null then final = bestReadable
+    print("  <color=#888888>  optArg probe: fired " + tried + ", usable handles " + hits + ".</color>")
+    if final != null then
+        globals.lastAccess = final
+        print("  <color=#55FF55>  optArg ROUTE IN: a *-arg vuln returned usable access on " + localIp + " (priv " + resolvePriv(final) + ") - stashed as lastAccess. Now try 'creds " + pubIp + " " + localIp + "' (read passwd) or, if root, 'nuke'.</color>")
+    else
+        print("  <color=#FFAA00>  optArg probe: no *-arg vuln returned a usable handle on " + localIp + " (numbers = failed/needs-a-different-arg). Report the lines above.</color>")
+    end if
+    return final
+end function
+
 doJump = function(pubIp, localIp, wantUser)
     tgt = localIp
     if tgt == "" then tgt = pubIp
     print("<color=#55FFFF>ReCoil jump @ " + tgt + "</color>  (local root escalation on the victim)")
     globals.firedNums = {}   // fresh per-run: don't carry number-vuln skips across targets
     globals.skippedDetail = []
+    globals.lastMetaInside = null
     // 1) a SHELL on the victim to run the local exploit from.
     vsh = null
     if lastShell != null then
@@ -2169,8 +2274,9 @@ doJump = function(pubIp, localIp, wantUser)
     end if
     if vsh == null then
         print("  <color=#FFAA00>Couldn't get a SHELL on the victim, direct or via the deep pivot.</color>")
-        print("  <color=#888888>The diag lines above show where it stopped. If the foothold gave a shell but inside-net_use found none, the next lever is a password-reset vuln on the victim.</color>")
+        print("  <color=#888888>No shell-returning vuln. Before the password-reset lever, trying the *-arg vulns WITH the LAN IP (a computer exploit wants it) ...</color>")
         printSkipped()
+        argProbe(pubIp, localIp)
         return
     end if
     vc = vsh.host_computer
