@@ -1,0 +1,195 @@
+
+// Show recovered creds in a window to read off for the mission.
+showCredsWindow = function(ip, creds, reply, wantUser)
+    win = create_window("ReCoil - credentials @ " + ip, 460, 400)
+    if win == null then
+        // no window (e.g. inside an ssh encryption process) - fall back to terminal
+        print("Recovered credentials:")
+        for c in creds
+            print("  " + c.user + " : " + c.pass)
+        end for
+        return
+    end if
+    col = win.add_column("cCreds")
+    col.add_label("lHdr", "Recovered from " + ip + "  (" + creds.len + " user(s))")
+    if reply != "" then
+        rLbl = "Any-user mission - reply with this line:"
+        if wantUser != "" then rLbl = "Mission names '" + wantUser + "' - reply with this line:"
+        col.add_label("lReply", rLbl)
+        col.add_input("iReply", reply, 0)   // selectable field, easy to copy
+        if wantUser == "" then
+            col.add_label("lNote", "Named mission? Use that user's line from the list below instead.")
+        end if
+    else if wantUser != "" then
+        col.add_label("lReply", "Mission user '" + wantUser + "' not usable here - check the list below.")
+    end if
+    col.add_label("lList", "All users on this machine:")
+    i = 0
+    for c in creds
+        shown = c.pass
+        if shown == "" then shown = "<not deciphered>"
+        star = ""
+        if wantUser != "" and c.user == wantUser then star = "   (mission user)"
+        col.add_label("l" + i, "  " + c.user + "  :  " + shown + star)
+        i = i + 1
+        if i >= 32 then break   // widget budget
+    end for
+    btnClose = col.add_button("bClose", "Close")
+    print("  <color=#888888>(the ReCoil prompt is paused - CLOSE this window to carry on; don't Ctrl+C)</color>")
+    win.show
+    while true
+        ev = win.wait_event
+        if ev == null then continue
+        if ev.type == "close" then return
+        if ev.type == "click" and ev.id == "bClose" then
+            win.close
+            return
+        end if
+    end while
+end function
+
+doCreds = function(pubIp, localIp, wantUser)
+    if crypto == null then
+        print("<color=#FF5555>crypto.so not loaded - can't decipher. Install it first.</color>")
+        return
+    end if
+    tgt = pubIp
+    if localIp != "" then tgt = localIp + " behind " + pubIp
+    print("<color=#55FFFF>ReCoil creds @ " + tgt + "</color>")
+    acc = getAccess(pubIp, localIp)
+    if acc.ok == 0 then
+        print("  <color=#FF5555>" + acc.msg + "</color>")
+        return
+    end if
+    if skippedVulns > 0 then
+        print("  <color=#888888>(left " + skippedVulns + " firewall/password-changing vuln(s) unfired - they'd only alter the victim)</color>")
+    end if
+    shownIp = localIp
+    if shownIp == "" then shownIp = pubIp
+    // Always keep the handle so 'clean' / escalation can reuse it, even if it
+    // can't read passwd. A "file" access is a privileged file handle (no
+    // computer object) - we read/write by navigating from it.
+    globals.lastAccess = {"kind": acc.kind, "val": acc.val, "ip": shownIp}
+    if acc.kind == "shell" then
+        globals.lastShell = acc.val
+        globals.lastShellIp = shownIp
+    end if
+    // Is this access confirmed to be ON the target machine? A computer/shell whose
+    // local_ip == the target is verified (the proven-paid missions all matched).
+    // A file handle (no local_ip) or a handle reporting a different IP is NOT.
+    verified = acc.hasIndex("verified") and acc.verified
+    realIp = ""
+    if acc.hasIndex("realIp") then realIp = acc.realIp
+    if acc.kind == "file" then
+        print("  <color=#55FF55>got a privileged file handle (often root) - reading the filesystem through it.</color>")
+        print("  <color=#888888>(a file has no local_ip, so this machine can't be IP-verified - see the users check below)</color>")
+    else if acc.readable and not verified then
+        whatIp = realIp
+        if whatIp == "" or whatIp == null then whatIp = "none/unreadable"
+        print("  <color=#FFAA00>got root/read access, but on a machine reporting local_ip '" + whatIp + "', NOT the target " + shownIp + ".</color>")
+        print("  <color=#FFAA00>A bounced priv-esc can land root on the FOOTHOLD, not the victim - so these may be the wrong machine's users.</color>")
+    end if
+    // getAccess already tried EVERY vuln and entry service for one that can read
+    // /etc/passwd. If none could, we hold only a limited login (e.g. guest).
+    via = ""
+    if acc.hasIndex("via") then via = acc.via
+    if not acc.readable then
+        print("  <color=#FFAA00>Best access on " + shownIp + " is a limited " + acc.kind + " that can't read /etc/passwd.</color>")
+        print("  <color=#FFAA00>No vuln here granted a passwd-reading user - this one needs root/privilege escalation.</color>")
+        print("  <color=#888888>The access is held: try 'clean' here, or the priv-esc step when it lands.</color>")
+        // Still remember the route (we got in; a log entry likely exists) so it
+        // can be revisited for cleaning / escalation later.
+        upsertRoute(pubIp, shownIp, via, [], "needs_clean", {"type": "creds", "wantUser": wantUser})
+        return
+    end if
+    pf = accFile(acc, "/etc/passwd")
+    if pf == null then
+        print("  <color=#FF5555>/etc/passwd vanished after landing - try creds again.</color>")
+        return
+    end if
+    content = pf.get_content
+    if content == null or typeof(content) != "string" then
+        print("  <color=#FF5555>Couldn't read /etc/passwd (lost access - try creds again).</color>")
+        return
+    end if
+    entries = parsePasswd(content)
+    if entries.len == 0 then
+        print("  <color=#FFAA00>/etc/passwd had no parseable entries.</color>")
+        return
+    end if
+    // Decipher EVERY user so the full list is visible (named missions need a
+    // specific user's line, not just the first).
+    creds = []
+    userFound = false
+    for e in entries
+        pw = crypto.decipher(e.hash)
+        if pw == null or typeof(pw) != "string" then pw = ""
+        creds.push({"user": e.user, "pass": pw})
+        if e.user == wantUser then userFound = true
+        marker = pw
+        if marker == "" then marker = "<not deciphered>"
+        tag = ""
+        if wantUser != "" and e.user == wantUser then tag = "   <- mission user"
+        print("  " + pad(e.user, 16) + " " + marker + tag)
+    end for
+    // Choose the suggested reply line.
+    reply = ""
+    namedMissing = false
+    if wantUser != "" then
+        for c in creds
+            if c.user == wantUser and c.pass != "" then reply = c.user + " " + c.pass
+        end for
+        if reply == "" then namedMissing = true
+    else
+        for c in creds
+            if reply == "" and c.pass != "" then reply = c.user + " " + c.pass
+        end for
+    end if
+    // Only hand over a ready-to-send reply when we're confident these users belong
+    // to the TARGET. Verified (local_ip matched) = trust. Unverified = the named
+    // user being present is the only acceptable proof; for an any-user mission on an
+    // unverified handle we can't tell which machine it is, so we withhold the line.
+    suggest = reply
+    if namedMissing then
+        suggest = ""
+        if userFound then
+            print("  <color=#FF5555>Mission user '" + wantUser + "' is here but its password didn't decipher.</color>")
+        else
+            print("  <color=#FF5555>Mission user '" + wantUser + "' is NOT on " + shownIp + " - wrong machine, or the name differs. Don't reply with these.</color>")
+        end if
+    else if wantUser != "" then
+        // named mission, user found
+        if verified then
+            print("  <color=#55FF55>Reply (mission names " + wantUser + "): " + reply + "</color>")
+        else
+            print("  <color=#55FF55>Reply (mission names " + wantUser + "): " + reply + "</color>")
+            print("  <color=#888888>(machine not IP-verified, but the named user '" + wantUser + "' is present here - that's the check. Confirm, then reply.)</color>")
+        end if
+    else if reply != "" then
+        if verified then
+            print("  <color=#55FF55>Reply (any-user mission): " + reply + "</color>")
+            print("  <color=#888888>If the mission names a specific user, reply with THAT user's line above - not this one.</color>")
+        else
+            suggest = ""
+            print("  <color=#FF5555>NOT suggesting a reply: couldn't confirm this access is on " + shownIp + " (it may be the foothold, not the victim).</color>")
+            print("  <color=#888888>The users above are from an unverified machine. Re-run creds, or land on the victim itself (deeper priv-esc) before replying.</color>")
+        end if
+    end if
+    // Remember the route with its cracked logins so the machine can be
+    // revisited (to clean the log) without re-cracking from scratch.
+    upsertRoute(pubIp, shownIp, via, creds, "needs_clean", {"type": "creds", "wantUser": wantUser})
+    showCredsWindow(shownIp, creds, suggest, wantUser)
+    // auto-clean: wipe the victim's log as we go, but ONLY on a VERIFIED handle on
+    // the victim itself - never touch a foothold's log on an unverified landing.
+    if verified and lastAccess != null then
+        print("  <color=#888888>auto-clean: wiping " + shownIp + "'s log ...</color>")
+        cstate = cleanMachine(lastAccess, shownIp)
+        updateRouteLog(shownIp, cstate)
+        if cstate == "cleaned" or cstate == "empty" then
+            print("  <color=#55FF55>log clean.</color>")
+        else
+            print("  <color=#FFAA00>couldn't wipe the log here (" + cstate + ") - left needs_clean; run 'clean' once you have root.</color>")
+        end if
+    end if
+    print("  <color=#55FF55>done - " + creds.len + " credential(s).</color>")
+end function

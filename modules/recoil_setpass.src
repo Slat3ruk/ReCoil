@@ -1,0 +1,345 @@
+
+// ---------- password-reset lever (setpass) ---------------------------
+// Burt's steer for shell-less deep victims (the 10.0.21.4 case): hardcode a
+// password the exploit injects, then log in with it. CONFIRMED from the API doc +
+// Hex source (redit0/hex-tool): a password-change overflow takes the NEW PASSWORD
+// as its 3rd arg (returns 1 ok / 0 fail) and the GAME PRINTS which user it resets
+// (user_input("") captures that line - Hex parses "user ([a-zA-Z0-9]+)"). We do NOT
+// choose the user; the vuln is tied to a registered non-root user. Firing with ""
+// reveals the user WITHOUT changing anything (returns 0, no password set) - a safe
+// probe before we confirm. A reset's 3rd arg is the password, NOT a bounce IP, so a
+// reset only hits ITS lib's host: to reset a user ON the victim the vuln must sit on
+// the victim's OWN lib, reached from inside via the deep pivot.
+
+// True if every char is a-z/A-Z/0-9 (the game rejects non-alphanumeric passwords).
+isAlnumPass = function(s)
+    if s == null or typeof(s) != "string" or s == "" then return false
+    for ch in s
+        if ALNUM.indexOf(ch) == null then return false
+    end for
+    return true
+end function
+
+// Pull a username out of a captured game line like "...for user Ambro. ..." - the
+// word of alphanumeric chars right after "user ".
+userFromCapture = function(cap)
+    if cap == null or cap == "" then return ""
+    i = cap.indexOf("user ")
+    if i == null then return ""
+    rest = cap[i + 5:]
+    name = ""
+    for ch in rest
+        if ALNUM.indexOf(ch) == null then break
+        name = name + ch
+    end for
+    return name
+end function
+
+// One-click confirm - setpass changes a REAL account (not destructive like nuke, so
+// not the red two-click), showing exactly which user/machine/password.
+setpassConfirm = function(user, victim, pass)
+    win = create_window("ReCoil - SET PASSWORD " + victim, 560, 300)
+    if win == null then return "nowin"
+    col = win.add_column("cS")
+    col.add_label("h1", "Inject a password on " + victim)
+    col.add_label("h2", "This CHANGES a real account on the victim:")
+    col.add_label("h3", "  user:     " + user)
+    col.add_label("h4", "  machine:  " + victim)
+    col.add_label("h5", "  new pass: " + pass)
+    col.add_label("h6", "Then ReCoil logs in as that user to land a shell.")
+    btn = col.add_button("bGo", "Set password for " + user)
+    btn.set_color("#AA7700")
+    col.add_button("bNo", "Cancel")
+    win.show
+    while true
+        ev = win.wait_event
+        if ev == null then continue
+        if ev.type == "close" then
+            win.close
+            return "cancel"
+        end if
+        if ev.type == "click" and ev.id == "bNo" then
+            win.close
+            return "cancel"
+        end if
+        if ev.type == "click" and ev.id == "bGo" then
+            win.close
+            return "go"
+        end if
+    end while
+end function
+
+doSetpass = function(pubIp, localIp, password, manualUser)
+    if manualUser == null then manualUser = ""
+    if password == "" then password = SETPASS_DEFAULT
+    tgt = localIp
+    if tgt == "" then tgt = pubIp
+    print("<color=#55FFFF>ReCoil setpass @ " + tgt + "</color>  (password-reset lever - inject a password, then log in)")
+    if localIp == "" then
+        print("  <color=#FF5555>setpass needs the victim's LOCAL IP too (the mission email gives it).</color>")
+        print("  usage: setpass <pubIp> <localIp> [password]   (or setpass #N from 'routes')")
+        return
+    end if
+    if not isAlnumPass(password) or password.len > 15 then
+        print("  <color=#FF5555>password must be alphanumeric and <= 15 chars (the game rejects the rest). Given: '" + password + "'</color>")
+        return
+    end if
+    globals.readLines = true   // we MUST read the game's printed line to learn the user
+    globals.lastMetaInside = null
+
+    // 1) reach the victim's OWN libs via the deep pivot (a reset can't bounce).
+    print("  reaching the victim's own libs (deep pivot) ...")
+    metaInside = null
+    footShell = getFootholdShell(pubIp)
+    if footShell != null then
+        fhc = footShell.host_computer
+        fip = "?"
+        if fhc != null then fip = fhc.local_ip
+        print("  <color=#55FF55>  foothold shell on " + fip + ".</color>")
+        metaInside = attachMetax(footShell)
+        if metaInside != null then
+            globals.lastMetaInside = metaInside
+            print("  <color=#55FF55>  metaxploit anchored inside the LAN - can scan the victim's own libs.</color>")
+        end if
+    end if
+
+    // 2) gather libs, tagged by vantage (victim's own vs foothold).
+    libs = []
+    if metaInside != null then
+        for num in [0, 22, 21, 80, 3306, 25, 443, 23, 8080]
+            s = metaInside.net_use(localIp, num)
+            if s != null and s.dump_lib != null then libs.push({"m": s.dump_lib, "src": "victim:" + num, "onVictim": true})
+        end for
+    end if
+    router = get_router(pubIp)
+    if router != null then
+        s0 = metax.net_use(pubIp, 0)
+        if s0 != null and s0.dump_lib != null then libs.push({"m": s0.dump_lib, "src": "foothold/router", "onVictim": false})
+        ports = used_ports(router)
+        if ports != null and typeof(ports) == "list" then
+            for p in ports
+                if p.is_closed then continue
+                s = metax.net_use(pubIp, port_number(p))
+                if s != null and s.dump_lib != null then libs.push({"m": s.dump_lib, "src": "foothold:" + port_number(p), "onVictim": false})
+            end for
+        end if
+    end if
+    if libs.len == 0 then
+        print("  <color=#FFAA00>  no libs reachable on the victim or the foothold - can't probe for a reset vuln.</color>")
+        return
+    end if
+
+    // TOPOLOGY report (hypothesis B): which of the victim's OWN ports are reachable
+    // from this one-hop pivot? If any show, the victim is one hop away and a reset on
+    // its own lib reaches it. If none, it's a subnet deeper (behind a second gateway)
+    // and we'd need a second pivot hop - reported, not built yet.
+    vports = []
+    for L in libs
+        if L.onVictim then vports.push(L.src)
+    end for
+    if vports.len > 0 then
+        print("  <color=#55FF55>  topology: victim " + localIp + " is reachable from this pivot (one hop) on " + previewNames(vports) + " - a reset on its own lib can land here.</color>")
+    else
+        print("  <color=#FFAA00>  topology: the victim exposes NO reachable port from this one-hop pivot (all 'Port not found'). 10.0.21.x is likely a subnet DEEPER than the foothold's 192.168.1.x - reaching it would need a SECOND pivot hop (anchor on the inner gateway, then net_use from there). Reporting this; the two-hop pivot isn't built yet.</color>")
+    end if
+
+    // MANUAL mode (Burt reads the reset username off-screen - needed because
+    // user_input() line-capture returns empty on 0.9.7449). Fire the victim's OWN
+    // vulns with the password (a reset sets this user; a computer-exploit harmlessly
+    // rejects the non-IP arg), then log in as the named user and verify local_ip.
+    if manualUser != "" then
+        victimLibs = []
+        for L in libs
+            if L.onVictim then victimLibs.push(L)
+        end for
+        if victimLibs.len == 0 then
+            print("  <color=#FFAA00>  can't reset '" + manualUser + "' on " + localIp + " - no victim lib is reachable from here (see topology above). Needs the second hop.</color>")
+            return
+        end if
+        print("  <color=#FFAA00>  manual reset: will inject '" + password + "' for user '" + manualUser + "' on " + localIp + " (firing the victim's own vulns, then logging in).</color>")
+        choice = setpassConfirm(manualUser, localIp, password)
+        if choice == "nowin" then
+            print("  <color=#FF5555>  couldn't open a confirm window. Aborting - won't change an account unconfirmed.</color>")
+            return
+        end if
+        if choice != "go" then
+            print("  <color=#888888>  cancelled - no password was changed.</color>")
+            return
+        end if
+        base = get_shell
+        if footShell != null then base = footShell   // from inside the LAN reaches a deep victim
+        landed = null
+        mbudget = SETPASS_BUDGET
+        for L in victimLibs
+            if landed != null then break
+            for pr in scanPairs(L.m)
+                if mbudget <= 0 or landed != null then break
+                mbudget = mbudget - 1
+                r = L.m.overflow(pr.addr, pr.zone, password)   // attempt the reset
+                print("  <color=#666666>    fired '" + pr.zone + "' [" + L.src + "] with the password (ret " + typeof(r) + ") - trying login ...</color>")
+                for svc in [{"p": 21, "s": "ftp"}, {"p": 22, "s": "ssh"}]
+                    sh = base.connect_service(localIp, svc.p, manualUser, password, svc.s)
+                    ty = typeof(sh)
+                    tyl = ty.lower
+                    if tyl == "shell" or tyl == "ftpshell" then
+                        hc = sh.host_computer
+                        ip = "?"
+                        if hc != null then ip = hc.local_ip
+                        print("  <color=#888888>      " + svc.s + ":" + svc.p + " => " + ty + " on " + ip + " " + matchTag(ip, localIp) + "</color>")
+                        if hc != null and ip == localIp then
+                            landed = {"kind": "shell", "val": sh, "ip": ip}
+                            break
+                        end if
+                    end if
+                end for
+            end for
+        end for
+        if landed == null then
+            print("  <color=#FFAA00>  no verified login as '" + manualUser + "' landed on " + localIp + " (the reset vuln may not have been among those fired, the username may differ, or SSH/FTP is closed to us). Report the run.</color>")
+            return
+        end if
+        globals.lastAccess = landed
+        globals.lastShell = landed.val
+        globals.lastShellIp = localIp
+        mpriv = resolvePriv(landed)
+        nextStep = "Now 'creds " + pubIp + " " + localIp + "' to read passwd"
+        if mpriv == "root" then nextStep = nextStep + ", or 'nuke' (that login is root)"
+        print("  <color=#55FF55>  ROUTE IN: verified login as '" + manualUser + "' on " + localIp + " (priv " + mpriv + ") - stashed as lastAccess. " + nextStep + ".</color>")
+        upsertRoute(pubIp, localIp, "setpass", [], "needs_clean", {"type": "creds"})
+        return
+    end if
+
+    // 3) PROBE with extra="" - no change, just read which user each reset would hit.
+    print("  probing for password-reset vulns (no change yet - just reading which user each would reset) ...")
+    budget = SETPASS_BUDGET
+    found = []
+    seen = {}
+    capHits = 0   // how many fires gave us a readable game line (is the capture working at all?)
+    fires = 0
+    for L in libs
+        if budget <= 0 then break
+        for pr in scanPairs(L.m)
+            if budget <= 0 then break
+            key = L.src + "|" + pr.zone
+            if seen.hasIndex(key) then continue
+            seen[key] = 1
+            budget = budget - 1
+            fires = fires + 1
+            // fire with "" = no password set (safe probe). We classify by the GAME'S
+            // printed line, not the return value: a reset prints "...password for user
+            // X..." whatever it returns on this build. (Hex's method.)
+            res = L.m.overflow(pr.addr, pr.zone, "")
+            cap = captureLine()
+            if cap != "" then capHits = capHits + 1
+            // always show the raw capture - if these come back empty, user_input()
+            // capture isn't working on this build and that's the real bug to chase.
+            print("  <color=#666666>    [" + L.src + "] '" + pr.zone + "' ret=" + typeof(res) + " raw: " + cap + "</color>")
+            low = cap.lower
+            if low.indexOf("password for user") != null then
+                user = userFromCapture(cap)
+                if user != "" then
+                    where = "ON THE VICTIM"
+                    tagc = "<color=#55FF55>"
+                    if not L.onVictim then
+                        where = "on the foothold (NOT the victim)"
+                        tagc = "<color=#FFAA00>"
+                    end if
+                    print("  " + tagc + "  reset vuln '" + pr.zone + "' [" + L.src + "] would reset user '" + user + "' " + where + ".</color>")
+                    found.push({"zone": pr.zone, "addr": pr.addr, "m": L.m, "user": user, "src": L.src, "onVictim": L.onVictim})
+                end if
+            end if
+        end for
+    end for
+
+    if found.len == 0 then
+        if capHits == 0 and fires > 0 then
+            print("  <color=#FF5555>  the game's result lines came back EMPTY on all " + fires + " fires - user_input() capture isn't returning text on this build, so we can't read which user a reset hits. That, not the absence of resets, is the blocker (your run clearly showed 'can't change password for user X' on screen).</color>")
+        else
+            print("  <color=#FFAA00>  no password-reset vuln detected (no 'password for user X' line). This victim may expose none we can reach.</color>")
+        end if
+        print("  <color=#888888>  trying Burt's other idea next: fire the *-arg computer-exploits with the LAN IP, now that we're anchored INSIDE the LAN ...</color>")
+        argProbe(pubIp, localIp)
+        return
+    end if
+
+    // 4) pick a VICTIM reset; a foothold reset is no use for this victim.
+    pick = null
+    for f in found
+        if f.onVictim then
+            pick = f
+            break
+        end if
+    end for
+    if pick == null then
+        print("  <color=#FFAA00>  the only reset vulns found are on the FOOTHOLD, not the victim " + localIp + " - resetting there won't get us onto the victim.</color>")
+        print("  <color=#888888>  trying Burt's other idea: fire the *-arg computer-exploits with the LAN IP from INSIDE the LAN ...</color>")
+        argProbe(pubIp, localIp)
+        return
+    end if
+
+    // 5) confirm (one click - it changes a real account, shown in full).
+    print("  <color=#FFAA00>  ready to inject '" + password + "' for user '" + pick.user + "' on " + localIp + " via vuln '" + pick.zone + "'.</color>")
+    choice = setpassConfirm(pick.user, localIp, password)
+    if choice == "nowin" then
+        print("  <color=#FF5555>  couldn't open a confirm window (inside an ssh process?). Aborting - won't change an account unconfirmed.</color>")
+        return
+    end if
+    if choice != "go" then
+        print("  <color=#888888>  cancelled - no password was changed.</color>")
+        return
+    end if
+
+    // 6) fire the reset with the real password.
+    print("  <color=#FFAA00>  injecting the password ...</color>")
+    rres = pick.m.overflow(pick.addr, pick.zone, password)
+    if typeof(rres) == "number" and rres == 1 then
+        print("  <color=#55FF55>  reset returned 1 - '" + pick.user + "' on " + localIp + " should now have password '" + password + "'.</color>")
+    else
+        tag = typeof(rres)
+        if typeof(rres) == "number" then tag = "number " + rres
+        cap2 = captureLine()
+        if cap2 != "" then print("  <color=#888888>      game said: " + cap2 + "</color>")
+        print("  <color=#FFAA00>  reset returned " + tag + " - not a confirmed success (0 = guest-restricted, non-alphanumeric, or >15 chars). Trying the login anyway in case it took.</color>")
+    end if
+
+    // 7) log in with the injected password -> a VERIFIED shell on the victim.
+    print("  logging in as '" + pick.user + "' with the injected password ...")
+    base = get_shell
+    if footShell != null then base = footShell   // from inside the LAN reaches a deep victim
+    landed = null
+    for svc in [{"p": 22, "s": "ssh"}, {"p": 21, "s": "ftp"}]
+        sh = base.connect_service(localIp, svc.p, pick.user, password, svc.s)
+        ty = typeof(sh)
+        if ty == "shell" then
+            hc = sh.host_computer
+            ip = "?"
+            if hc != null then ip = hc.local_ip
+            print("  <color=#888888>    " + svc.s + ":" + svc.p + " => shell on " + ip + " " + matchTag(ip, localIp) + "</color>")
+            if hc != null and ip == localIp then
+                landed = {"kind": "shell", "val": sh, "ip": ip}
+                break
+            end if
+        else
+            info = ty
+            if ty == "string" then info = sh
+            print("  <color=#888888>    " + svc.s + ":" + svc.p + " => " + info + "</color>")
+        end if
+    end for
+
+    if landed == null then
+        print("  <color=#FFAA00>  the reset may have worked, but no login landed a VERIFIED shell on " + localIp + " (SSH/FTP may be closed to us, or the reset didn't take). Report the lines above.</color>")
+        return
+    end if
+
+    globals.lastAccess = landed
+    globals.lastShell = landed.val
+    globals.lastShellIp = localIp
+    priv = resolvePriv(landed)
+    print("  <color=#55FF55>  ROUTE IN: verified shell on " + localIp + " as '" + pick.user + "' (priv " + priv + ") - stashed as lastAccess.</color>")
+    if priv == "root" then
+        print("  <color=#55FF55>  that user is ROOT - 'nuke " + pubIp + " " + localIp + "' now, or 'creds' to read passwd.</color>")
+    else
+        print("  <color=#55FF55>  now 'creds " + pubIp + " " + localIp + "' to read passwd, or 'jump' to escalate to root for a nuke.</color>")
+    end if
+    upsertRoute(pubIp, localIp, "setpass", [], "needs_clean", {"type": "creds"})
+end function

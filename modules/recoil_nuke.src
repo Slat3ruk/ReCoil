@@ -1,0 +1,310 @@
+// ---------- nuke (corrupt-data mission) ------------------------------
+// A corrupt mission = make the victim UNBOOTABLE: be root on the victim ->
+// delete /boot -> silent-clean the log (the delete logs an entry; the box is
+// about to die so this is the last chance) -> reboot -> kernel panic, dead box
+// -> reply to the contract email to claim it. Destructive + irreversible, so
+// everything sits behind a RED two-click confirm. nuke acts ONLY on a verified
+// (local_ip matches) root computer/shell on the victim - never a foothold or a
+// bare file handle. Reuses a verified root handle jump/root/pivot left in
+// globals.lastAccess (no re-exploit).
+BOOT_PATH = "/boot"
+
+// Join up to 6 names for display.
+previewNames = function(names)
+    if names.len == 0 then return "(empty)"
+    shown = []
+    for n in names
+        shown.push(n)
+        if shown.len >= 6 then break
+    end for
+    s = shown.join(", ")
+    if names.len > shown.len then s = s + ", ...(+" + (names.len - shown.len) + ")"
+    return s
+end function
+
+// nuke needs a computer or SHELL (reboot is a computer method - a file handle
+// can't reboot), the VERIFIED victim (local_ip == localIp), root enough to
+// delete /boot. Reuse a held verified victim handle if we have one, else land
+// one. Returns {ok, comp, acc, reused} or {ok:0, msg}.
+
+// Open a VERIFIED ROOT session on the victim using root's RECOVERED password, over
+// whatever service it exposes. Some victims (e.g. 10.0.21.4) have NO ssh(22) - only
+// ftp(21) reachable - so try ftp too and accept an ftpShell (its ftpComputer can
+// read/delete files, enough to nuke /boot; it just can't reboot). baseShell is a
+// shell we can reach the victim from (a held victim shell, or a foothold LAN peer).
+escalateRootHandle = function(pubIp, localIp, baseShell)
+    if baseShell == null then return null
+    rootPass = rootPasswordFor(pubIp, localIp)
+    if rootPass == "" then return null
+    for svc in [{"p": 21, "s": "ftp"}, {"p": 22, "s": "ssh"}]
+        rs = baseShell.connect_service(localIp, svc.p, "root", rootPass, svc.s)
+        if rs == null or typeof(rs) == "string" then continue
+        tyl = typeof(rs).lower
+        if tyl != "shell" and tyl != "ftpshell" then continue
+        hc = rs.host_computer
+        if hc == null or hc.local_ip != localIp then continue
+        print("  <color=#55FF55>  opened a root " + svc.s + " session on " + localIp + " with the recovered root password.</color>")
+        return {"kind": "shell", "val": rs, "ip": localIp}
+    end for
+    return null
+end function
+
+// Find a ROOT handle on the victim for nuke. Accepts a computer/shell (machine
+// IP-verified via local_ip) OR a root FILE handle (no local_ip - machine NOT
+// verified, flagged so the confirm window warns and reboot is skipped). Root is
+// decided by resolvePriv (permission-climb), not scraped prints. Returns
+// {ok, acc, comp(may be null), reused, priv, verified, canReboot} or {ok:0,msg}.
+// canReboot is true ONLY for a real `computer` handle - an ftpComputer/file handle
+// can delete /boot but has no reboot method (box dies at its next admin reboot).
+getNukeAccess = function(pubIp, localIp)
+    if lastAccess != null and lastAccess.ip == localIp then
+        pv = resolvePriv(lastAccess)
+        if pv == "root" then
+            c = accessComputer(lastAccess)
+            ver = (c != null and c.local_ip == localIp)
+            if lastAccess.kind == "file" or ver then
+                return {"ok": 1, "acc": lastAccess, "comp": c, "reused": true, "priv": pv, "verified": ver, "canReboot": (c != null and typeof(c) == "computer")}
+            end if
+        end if
+        // held a VERIFIED-victim handle but it isn't root (e.g. the guest shell the
+        // optArg probe stashed) - escalate with root's recovered password over the
+        // victim's own service, no new overflows.
+        if lastAccess.kind == "shell" then
+            ra = escalateRootHandle(pubIp, localIp, lastAccess.val)
+            if ra != null then
+                rc = accessComputer(ra)
+                return {"ok": 1, "acc": ra, "comp": rc, "reused": false, "priv": "root", "verified": true, "canReboot": (rc != null and typeof(rc) == "computer")}
+            end if
+        end if
+    end if
+    acc = getAccess(pubIp, localIp)
+    if acc.ok == 0 then return {"ok": 0, "msg": acc.msg}
+    a = {"kind": acc.kind, "val": acc.val, "ip": localIp}
+    c = accessComputer(a)
+    verified = false
+    if acc.kind != "file" then
+        if c == null then return {"ok": 0, "msg": "no computer object from the access."}
+        if c.local_ip != localIp then
+            return {"ok": 0, "msg": "the access landed on local_ip '" + c.local_ip + "', NOT the victim " + localIp + " (likely the foothold). Won't nuke an unverified machine. Run 'jump " + pubIp + " " + localIp + "' to root the victim itself, then 'nuke'."}
+        end if
+        verified = true
+    end if
+    pv = resolvePriv(a)
+    if pv != "root" then
+        // not root, but if we have root's password + a shell to reach the victim,
+        // open a real root session (ftp or ssh) and use that instead.
+        base = null
+        if a.kind == "shell" then base = a.val
+        if base == null and lastAccess != null and lastAccess.kind == "shell" then base = lastAccess.val
+        if base == null then base = getFootholdShell(pubIp)
+        ra = escalateRootHandle(pubIp, localIp, base)
+        if ra != null then
+            rc = accessComputer(ra)
+            return {"ok": 1, "acc": ra, "comp": rc, "reused": false, "priv": "root", "verified": true, "canReboot": (rc != null and typeof(rc) == "computer")}
+        end if
+        return {"ok": 0, "msg": "the access we hold reads as '" + pv + "', not root - can't delete /boot. Get root first ('creds' to recover root's password, then I can open a root ftp/ssh session), or 'jump'/'pivot'."}
+    end if
+    return {"ok": 1, "acc": a, "comp": c, "reused": false, "priv": pv, "verified": verified, "canReboot": (c != null and typeof(c) == "computer")}
+end function
+
+// List /boot for the confirm + report whether we can write it (root check).
+// Works off any handle (computer/shell/file) via accFile - 5hell rclean / Hex
+// nuke_hard both drive /boot off a bare file handle, no shell needed.
+bootListing = function(acc)
+    f = accFile(acc, BOOT_PATH)
+    if f == null or not (f isa map) then return {"exists": false, "names": [], "writable": false}
+    writable = false
+    if f.hasIndex("has_permission") then writable = (f.has_permission("w") == 1)
+    names = []
+    if f.hasIndex("is_folder") and f.is_folder then
+        kids = []
+        gf = f.get_folders
+        if gf isa list then kids = kids + gf
+        gfi = f.get_files
+        if gfi isa list then kids = kids + gfi
+        for k in kids
+            if k == null or not (k isa map) or not k.hasIndex("name") then continue
+            names.push(k.name)
+        end for
+    end if
+    return {"exists": true, "names": names, "writable": writable}
+end function
+
+// Delete /boot. Try the folder outright; if it survives, delete its files one by
+// one (the kernel file is what matters) then retry the folder. Re-resolves the
+// node via accFile each time, so it works through a file handle too.
+deleteBoot = function(acc)
+    f = accFile(acc, BOOT_PATH)
+    if f == null then return {"ok": true, "msg": BOOT_PATH + " already gone", "partial": false}
+    res = f.delete
+    if accFile(acc, BOOT_PATH) == null then return {"ok": true, "msg": "deleted " + BOOT_PATH, "partial": false}
+    killed = []
+    f2 = accFile(acc, BOOT_PATH)
+    if f2 != null and f2 isa map and f2.hasIndex("is_folder") and f2.is_folder then
+        files = f2.get_files
+        if files isa list then
+            for kf in files
+                if kf == null or not (kf isa map) or not kf.hasIndex("name") then continue
+                nm = kf.name
+                kf.delete
+                killed.push(nm)
+            end for
+        end if
+    end if
+    f3 = accFile(acc, BOOT_PATH)
+    retry = ""
+    if f3 != null then
+        rr = f3.delete
+        if typeof(rr) == "string" then retry = rr
+    end if
+    if accFile(acc, BOOT_PATH) == null then
+        return {"ok": true, "msg": "deleted " + BOOT_PATH + " (removed " + killed.len + " file(s) first)", "partial": false}
+    end if
+    partialOk = killed.len > 0
+    emsg = "couldn't fully remove " + BOOT_PATH
+    if typeof(res) == "string" and res != "" then emsg = emsg + " (" + res + ")"
+    if retry != "" then emsg = emsg + " (retry: " + retry + ")"
+    if partialOk then emsg = emsg + "; but removed file(s): " + killed.join(", ")
+    return {"ok": false, "msg": emsg, "partial": partialOk}
+end function
+
+// Reboot a computer (standard mode - safe mode is refused on remote boxes).
+rebootComp = function(comp)
+    sig = comp.reboot(0)
+    if sig == 1 then return {"ok": true, "msg": "reboot signal emitted"}
+    if typeof(sig) == "string" then return {"ok": false, "msg": sig}
+    if sig == null then return {"ok": false, "msg": "reboot returned null (bad arg / not a computer)"}
+    return {"ok": false, "msg": "unexpected reboot result (" + typeof(sig) + ")"}
+end function
+
+// RED two-click confirm covering the whole destructive sequence. Returns
+// "go" | "cancel" | "nowin".
+confirmNuke = function(ip, names, verified, canReboot)
+    win = create_window("ReCoil - NUKE " + ip, 560, 460)
+    if win == null then return "nowin"
+    col = win.add_column("cN")
+    col.add_label("h1", "*** NUKE - make " + ip + " permanently unbootable ***")
+    hdr = "On the VERIFIED victim " + ip + " this will:"
+    if not verified then hdr = "On " + ip + " this will:"
+    col.add_label("h2", hdr)
+    col.add_label("h3", "  1. DELETE " + BOOT_PATH + "  (" + names.len + " item(s): " + previewNames(names) + ")")
+    col.add_label("h4", "  2. SILENT CLEAN /var/system.log  (wipe the delete's trace)")
+    if canReboot then
+        col.add_label("h5", "  3. REBOOT it  ->  Kernel panic, never boots again")
+    else
+        col.add_label("h5", "  3. (CAN'T reboot via a file handle - it dies at its next reboot)")
+    end if
+    if not verified then
+        wl = col.add_label("hW", "!! WARNING: FILE HANDLE - machine is NOT IP-verified. Make SURE " + ip + " is the victim, not the foothold, before confirming. !!")
+    end if
+    col.add_label("h6", "IRREVERSIBLE. Click the red button TWICE to go ahead.")
+    btn = col.add_button("bGo", "NUKE " + ip)
+    btn.set_color("#AA0000")
+    col.add_button("bNo", "Cancel")
+    clicks = 0
+    win.show
+    while true
+        ev = win.wait_event
+        if ev == null then continue
+        if ev.type == "close" then
+            win.close
+            return "cancel"
+        end if
+        if ev.type == "click" and ev.id == "bNo" then
+            win.close
+            return "cancel"
+        end if
+        if ev.type == "click" and ev.id == "bGo" then
+            clicks = clicks + 1
+            if clicks == 1 then
+                btn.set_text("CONFIRM - click again to NUKE " + ip)
+                btn.set_color("#FF3333")
+            else
+                win.close
+                return "go"
+            end if
+        end if
+    end while
+end function
+
+doNuke = function(pubIp, localIp)
+    tgt = localIp
+    if tgt == "" then tgt = pubIp
+    print("<color=#55FFFF>ReCoil nuke @ " + tgt + "</color>  (corrupt mission - make the victim unbootable)")
+    if localIp == "" then
+        print("  <color=#FF5555>nuke needs the victim's LOCAL IP too (the mission email gives it).</color>")
+        print("  usage: nuke <pubIp> <localIp>   (or nuke #N from 'routes')")
+        return
+    end if
+    r = getNukeAccess(pubIp, localIp)
+    if r.ok == 0 then
+        print("  <color=#FF5555>" + r.msg + "</color>")
+        return
+    end if
+    comp = r.comp
+    acc = r.acc
+    held = acc.kind
+    if r.verified then held = held + ", root, IP-verified"
+    if not r.verified then held = held + ", root, machine NOT IP-verified"
+    if r.reused then
+        print("  <color=#55FF55>reusing a held root handle on " + localIp + " (" + held + ").</color>")
+    else
+        print("  <color=#55FF55>landed a root handle on " + localIp + " (" + held + ").</color>")
+    end if
+    if not r.verified then
+        print("  <color=#FFAA00>NOTE: a file handle has no local_ip, so we can't prove this is the victim (not the foothold). The confirm window will warn; make sure before you click.</color>")
+    end if
+    globals.lastAccess = acc
+    bl = bootListing(acc)
+    if not bl.exists then
+        print("  <color=#FFAA00>" + BOOT_PATH + " isn't here - already corrupted? Reboot would still finish it off.</color>")
+    else
+        print("  " + BOOT_PATH + " holds " + bl.names.len + " item(s): " + previewNames(bl.names))
+        if not bl.writable then
+            print("  <color=#FFAA00>No WRITE access to " + BOOT_PATH + " - this handle isn't root enough to delete it.</color>")
+            print("  <color=#888888>Root the victim first ('jump " + pubIp + " " + localIp + "', or pivot/root), then 'nuke'.</color>")
+            return
+        end if
+    end if
+    choice = confirmNuke(localIp, bl.names, r.verified, r.canReboot)
+    if choice == "nowin" then
+        print("  <color=#FF5555>couldn't open a confirm window (inside an ssh process?). Aborting - nuke won't run unconfirmed.</color>")
+        return
+    end if
+    if choice != "go" then
+        print("  <color=#888888>cancelled - nothing was touched.</color>")
+        return
+    end if
+    print("  <color=#FFAA00>deleting " + BOOT_PATH + " ...</color>")
+    dres = deleteBoot(acc)
+    if dres.ok then
+        print("  <color=#55FF55>  " + dres.msg + ".</color>")
+    else
+        print("  <color=#FFAA00>  " + dres.msg + "</color>")
+        if not dres.partial then
+            print("  <color=#FF5555>  nothing was deleted - stopping before the reboot (the box would still boot).</color>")
+            upsertRoute(pubIp, localIp, "nuke", [], "needs_clean", {"type": "corrupt"})
+            return
+        end if
+        print("  <color=#888888>  (the kernel file was removed even though the folder stayed - reboot should still panic)</color>")
+    end if
+    print("  <color=#FFAA00>silent clean - wiping /var/system.log before the reboot (last chance; a dead box can't be re-entered) ...</color>")
+    cleanMachine(acc, localIp)
+    if not r.canReboot then
+        print("  <color=#FFAA00>  this handle can't send a reboot (reboot is a full-computer method; a file/ftp handle has none).</color>")
+        print("  <color=#55FF55>  /boot is deleted, so " + localIp + " will kernel-panic at its next (admin) reboot and stay down.</color>")
+        print("  <color=#55FF55>NUKE done (delete+clean). Reply to the contract email once it's confirmed down.</color>")
+        upsertRoute(pubIp, localIp, "nuke", [], "nuked", {"type": "corrupt"})
+        return
+    end if
+    print("  <color=#FFAA00>rebooting " + localIp + " (final step) ...</color>")
+    rb = rebootComp(comp)
+    if rb.ok then
+        print("  <color=#55FF55>  " + rb.msg + " - " + localIp + " should kernel-panic and stay down.</color>")
+        print("  <color=#55FF55>NUKE done. Reply to the contract email with any text to claim the mission.</color>")
+    else
+        print("  <color=#FF5555>  reboot failed: " + rb.msg + "</color>")
+        print("  <color=#888888>  /boot is already gone, so the box dies at its next reboot anyway - retry 'nuke' or reboot it by hand.</color>")
+    end if
+    upsertRoute(pubIp, localIp, "nuke", [], "nuked", {"type": "corrupt"})
+end function

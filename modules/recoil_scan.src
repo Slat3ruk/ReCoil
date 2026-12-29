@@ -1,0 +1,89 @@
+
+// ---------- recon ----------------------------------------------------
+// Returns a list of row maps, or a string error message.
+doScan = function(ip)
+    router = get_router(ip)
+    if router == null then return "No route to " + ip + " (host offline or bad IP)."
+    ports = used_ports(router)
+    if ports == null then return "Couldn't read ports on " + ip + "."
+    if typeof(ports) == "string" then return ports
+    rows = []
+    for p in ports
+        num = port_number(p)
+        info = port_info(router, p)
+        svc = "?"
+        ver = ""
+        if info != null and typeof(info) == "string" then
+            parts = splitFirst(info)
+            svc = parts[0]
+            ver = parts[1]
+        end if
+        closed = false
+        if p.is_closed then closed = true
+        rows.push({"num": num, "service": svc, "version": ver, "closed": closed})
+    end for
+    return rows
+end function
+
+printScan = function(ip, rows)
+    print("<color=#55FFFF>Target " + ip + "</color>  -  " + rows.len + " port(s)")
+    print(pad("PORT", 7) + pad("SERVICE", 16) + pad("VERSION", 12) + "STATUS")
+    print("-------------------------------------------------")
+    for r in rows
+        st = "open"
+        if r.closed then st = "closed"
+        print(pad(r.num, 7) + pad(r.service, 16) + pad(r.version, 12) + st)
+    end for
+end function
+
+// ---------- exploit engine -------------------------------------------
+// Scan one metaLib and return a list of {addr, zone, desc} overflow pairs.
+// Default = the no-argument vulns (auto-fireable). argMode=true = ONLY the `*`
+// vulns that NEED an optArg (per the API doc: a LAN IP for computer exploits, or a
+// new password for password-change exploits) - used by the optArg route-in probe.
+scanPairs = function(mlib, argMode)
+    if argMode == null then argMode = false
+    pairs = []
+    addrs = metax.scan(mlib)
+    if addrs == null or typeof(addrs) != "list" then return pairs
+    for addr in addrs
+        sa = metax.scan_address(mlib, addr)
+        if sa == null or typeof(sa) != "string" then continue
+        segs = sa.split("Unsafe check: ")   // ": " and " " are literal to regex
+        for seg in segs
+            ls = seg.indexOf("<b>")
+            if ls == null then continue
+            le = seg.indexOf("</b>")
+            if le == null then continue
+            zone = seg[ls + 3:le]
+            if zone == "" then continue
+            desc = seg[le + 4:].trim   // the vuln's own words after the label (the CLUE)
+            if desc.indexOf(char(10)) != null then desc = desc.split(char(10))[0].trim
+            needsArg = (seg.indexOf("*") != null)   // the `*` = this vuln takes an optArg
+            if needsArg then
+                if argMode then
+                    pairs.push({"addr": addr, "zone": zone, "desc": desc, "needsArg": true})
+                else
+                    // not auto-fired here (no arg), but SHOWN - a computer exploit
+                    // wants the target LAN IP; a password-change wants a new password.
+                    globals.skippedDetail.push({"zone": zone, "desc": desc, "why": "takes an argument - a LAN IP (computer exploit) or a new password"})
+                end if
+                continue
+            end if
+            if argMode then continue   // arg-probe only wants the `*` vulns
+            // SKIP vulns that only CHANGE the victim without giving us access:
+            // firewall togglers and password changers. Credential farming READS
+            // /etc/passwd through the access we land - it never needs a vuln that
+            // toggles the firewall or writes a password, and those only alter the
+            // target, so leave them out (match by the plain keywords when present).
+            low = seg.lower
+            if low.indexOf("firewall") != null or low.indexOf("password") != null then
+                globals.skippedVulns = globals.skippedVulns + 1
+                globals.skippedDetail.push({"zone": zone, "desc": desc, "why": "firewall/password - only alters the victim"})
+                continue
+            end if
+            pairs.push({"addr": addr, "zone": zone, "desc": desc})
+        end for
+    end for
+    return pairs
+end function
