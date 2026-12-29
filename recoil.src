@@ -58,7 +58,7 @@
 //  rights, no shell/SSH needed.
 // =====================================================================
 
-RECOIL_VERSION = "2.9"
+RECOIL_VERSION = "2.10"
 
 // ---------- command-line arguments (handled BEFORE loading libs) ----------
 arg0 = ""
@@ -540,13 +540,19 @@ diagResult = function(mode, zone, res, rt, localIp)
         if dc == null then
             info = "(no computer object)"
         else
-            lip = "?"
-            if dc.hasIndex("local_ip") then lip = dc.local_ip
+            // local_ip is an intrinsic method, not a map key, so read it DIRECTLY
+            // (hasIndex is false for intrinsics - that's why it showed '?' before).
+            lip = dc.local_ip
+            shown = lip
+            if lip == null then shown = "(null)"
+            if lip == "" then shown = "(empty)"
+            nm = dc.get_name
+            if nm == null then nm = "?"
             rd = "no"
             if canReadPasswd(dc) then rd = "YES"
             match = "mismatch"
             if localIp == "" or lip == localIp then match = "match"
-            info = "local_ip=" + lip + " (" + match + ") reads_passwd=" + rd
+            info = "local_ip=" + shown + " (" + match + ") host=" + nm + " reads_passwd=" + rd
         end if
     else if rt == "file" then
         pf = fileResolve(res, "/etc/passwd")
@@ -596,7 +602,8 @@ tryLibForVictim = function(mlib, localIp, mode)
             // it's preferred only below a verified computer/shell. If it can read
             // /etc/passwd it's a passwd-reading access in its own right.
             if fileAcc == null and canReadPasswdFile(res) then
-                fileAcc = {"kind": "file", "val": res, "readable": true}
+                // a file handle has no local_ip, so it can't be machine-verified
+                fileAcc = {"kind": "file", "val": res, "readable": true, "verified": false, "realIp": ""}
             end if
             continue
         end if
@@ -606,12 +613,13 @@ tryLibForVictim = function(mlib, localIp, mode)
         verified = (localIp == "" or comp.local_ip == localIp)
         if canReadPasswd(comp) then
             // A handle that can READ /etc/passwd is what creds needs. If it's the
-            // verified machine, take it outright. If it reads passwd but reports a
-            // different local_ip (e.g. a root priv-esc that hands back a different
-            // computer object), DON'T throw the root access away - keep it as
-            // machine-unverified access (the deciphered users are then the check).
-            if verified then return {"kind": rt, "val": res, "readable": true}
-            if unver == null then unver = {"kind": rt, "val": res, "readable": true, "unverified": true}
+            // verified machine (local_ip == the target), take it outright - these
+            // are genuinely the victim's users. If it reads passwd but reports a
+            // DIFFERENT local_ip, don't throw it away, but keep it as UNVERIFIED:
+            // a bounced priv-esc can land root on the foothold, not the victim, so
+            // its users may be the wrong machine's. Record the real IP it reports.
+            if verified then return {"kind": rt, "val": res, "readable": true, "verified": true, "realIp": comp.local_ip}
+            if unver == null then unver = {"kind": rt, "val": res, "readable": true, "verified": false, "realIp": comp.local_ip}
         else
             // a limited (non-reading) handle - only trust it as a fallback when
             // it's the verified machine (an unverified one may be the router).
@@ -839,13 +847,20 @@ doCreds = function(pubIp, localIp, wantUser)
         globals.lastShell = acc.val
         globals.lastShellIp = shownIp
     end if
+    // Is this access confirmed to be ON the target machine? A computer/shell whose
+    // local_ip == the target is verified (the proven-paid missions all matched).
+    // A file handle (no local_ip) or a handle reporting a different IP is NOT.
+    verified = acc.hasIndex("verified") and acc.verified
+    realIp = ""
+    if acc.hasIndex("realIp") then realIp = acc.realIp
     if acc.kind == "file" then
         print("  <color=#55FF55>got a privileged file handle (often root) - reading the filesystem through it.</color>")
-        print("  <color=#888888>(a file has no local_ip, so this isn't machine-verified; the users below are the check)</color>")
-    end if
-    if acc.hasIndex("unverified") and acc.unverified then
-        print("  <color=#55FF55>got root/privileged access that can read /etc/passwd (via priv-esc).</color>")
-        print("  <color=#888888>(this handle reports a different local_ip, so it isn't machine-verified; the users below are the check)</color>")
+        print("  <color=#888888>(a file has no local_ip, so this machine can't be IP-verified - see the users check below)</color>")
+    else if acc.readable and not verified then
+        whatIp = realIp
+        if whatIp == "" or whatIp == null then whatIp = "none/unreadable"
+        print("  <color=#FFAA00>got root/read access, but on a machine reporting local_ip '" + whatIp + "', NOT the target " + shownIp + ".</color>")
+        print("  <color=#FFAA00>A bounced priv-esc can land root on the FOOTHOLD, not the victim - so these may be the wrong machine's users.</color>")
     end if
     // getAccess already tried EVERY vuln and entry service for one that can read
     // /etc/passwd. If none could, we hold only a limited login (e.g. guest).
@@ -903,22 +918,40 @@ doCreds = function(pubIp, localIp, wantUser)
             if reply == "" and c.pass != "" then reply = c.user + " " + c.pass
         end for
     end if
+    // Only hand over a ready-to-send reply when we're confident these users belong
+    // to the TARGET. Verified (local_ip matched) = trust. Unverified = the named
+    // user being present is the only acceptable proof; for an any-user mission on an
+    // unverified handle we can't tell which machine it is, so we withhold the line.
+    suggest = reply
     if namedMissing then
+        suggest = ""
         if userFound then
             print("  <color=#FF5555>Mission user '" + wantUser + "' is here but its password didn't decipher.</color>")
         else
-            print("  <color=#FF5555>Mission user '" + wantUser + "' is NOT on " + shownIp + " - wrong machine, or the name differs.</color>")
+            print("  <color=#FF5555>Mission user '" + wantUser + "' is NOT on " + shownIp + " - wrong machine, or the name differs. Don't reply with these.</color>")
         end if
     else if wantUser != "" then
-        print("  <color=#55FF55>Reply (mission names " + wantUser + "): " + reply + "</color>")
+        // named mission, user found
+        if verified then
+            print("  <color=#55FF55>Reply (mission names " + wantUser + "): " + reply + "</color>")
+        else
+            print("  <color=#55FF55>Reply (mission names " + wantUser + "): " + reply + "</color>")
+            print("  <color=#888888>(machine not IP-verified, but the named user '" + wantUser + "' is present here - that's the check. Confirm, then reply.)</color>")
+        end if
     else if reply != "" then
-        print("  <color=#55FF55>Reply (any-user mission): " + reply + "</color>")
-        print("  <color=#888888>If the mission names a specific user, reply with THAT user's line above - not this one.</color>")
+        if verified then
+            print("  <color=#55FF55>Reply (any-user mission): " + reply + "</color>")
+            print("  <color=#888888>If the mission names a specific user, reply with THAT user's line above - not this one.</color>")
+        else
+            suggest = ""
+            print("  <color=#FF5555>NOT suggesting a reply: couldn't confirm this access is on " + shownIp + " (it may be the foothold, not the victim).</color>")
+            print("  <color=#888888>The users above are from an unverified machine. Re-run creds, or land on the victim itself (deeper priv-esc) before replying.</color>")
+        end if
     end if
     // Remember the route with its cracked logins so the machine can be
     // revisited (to clean the log) without re-cracking from scratch.
     upsertRoute(pubIp, shownIp, via, creds, "needs_clean", {"type": "creds", "wantUser": wantUser})
-    showCredsWindow(shownIp, creds, reply, wantUser)
+    showCredsWindow(shownIp, creds, suggest, wantUser)
     print("  <color=#55FF55>done - " + creds.len + " credential(s).</color>")
 end function
 
