@@ -58,7 +58,7 @@
 //  rights, no shell/SSH needed.
 // =====================================================================
 
-RECOIL_VERSION = "2.15"
+RECOIL_VERSION = "2.16"
 
 // ---------- command-line arguments (handled BEFORE loading libs) ----------
 arg0 = ""
@@ -77,6 +77,8 @@ if arg0 == "-h" or arg0 == "--help" or arg0 == "-help" or arg0 == "help" then
     print("  exploit <ip> [localIp]         Land a shell and report what you got.")
     print("  clean [pubIp] [localIp]        Show + wipe /var/system.log on target.")
     print("  root <pubIp> <localIp>         Escalate to root via root's own SSH.")
+    print("  jump <pubIp> <localIp> [user]  Escalate to root ON the victim (local libs).")
+    print("  nuke <pubIp> <localIp>         Corrupt mission: /boot -> clean -> reboot.")
     print("  routes [clear]                 List routes remembered across runs.")
     print("  ports   info   help   clear   exit")
     print("")
@@ -962,6 +964,18 @@ doCreds = function(pubIp, localIp, wantUser)
     // revisited (to clean the log) without re-cracking from scratch.
     upsertRoute(pubIp, shownIp, via, creds, "needs_clean", {"type": "creds", "wantUser": wantUser})
     showCredsWindow(shownIp, creds, suggest, wantUser)
+    // auto-clean: wipe the victim's log as we go, but ONLY on a VERIFIED handle on
+    // the victim itself - never touch a foothold's log on an unverified landing.
+    if verified and lastAccess != null then
+        print("  <color=#888888>auto-clean: wiping " + shownIp + "'s log ...</color>")
+        cstate = cleanMachine(lastAccess, shownIp)
+        updateRouteLog(shownIp, cstate)
+        if cstate == "cleaned" or cstate == "empty" then
+            print("  <color=#55FF55>log clean.</color>")
+        else
+            print("  <color=#FFAA00>couldn't wipe the log here (" + cstate + ") - left needs_clean; run 'clean' once you have root.</color>")
+        end if
+    end if
     print("  <color=#55FF55>done - " + creds.len + " credential(s).</color>")
 end function
 
@@ -1480,13 +1494,56 @@ jumpResStr = function(res)
     return t
 end function
 
-// best-effort removal of the files we planted on the victim
-tidyJump = function(vc, wdir)
-    names = ["rc_jump.src", "rc_jump", "rc_jump_out.txt", "metaxploit.so"]
-    for n in names
+// Upgrade the guest shell to a REAL root shell using root's recovered password
+// (connect_service over SSH to the victim's own IP), verified by local_ip. This is
+// what leaves a genuine root handle in globals.lastAccess for the nuke module.
+jumpEscalateRoot = function(vsh, localIp, creds)
+    rootPass = ""
+    for c in creds
+        if c.user == "root" and c.pass != "" then rootPass = c.pass
+    end for
+    if rootPass == "" then
+        print("  <color=#888888>no root password among the recovered logins - leaving the exploited shell in hand (not a verified root).</color>")
+        return null
+    end if
+    print("  opening a real root shell on " + localIp + ":22 with the recovered root password ...")
+    rs = vsh.connect_service(localIp, 22, "root", rootPass, "ssh")
+    if rs == null then
+        print("  <color=#888888>  connect_service returned null - SSH(22) is probably closed on the victim.</color>")
+        return null
+    end if
+    if typeof(rs) == "string" then
+        print("  <color=#888888>  connect_service: " + rs + "</color>")
+        return null
+    end if
+    if typeof(rs) != "shell" then return null
+    hc = rs.host_computer
+    if hc == null then return null
+    if hc.local_ip != localIp then
+        print("  <color=#888888>  root shell reports local_ip '" + hc.local_ip + "', not " + localIp + " - not using it.</color>")
+        return null
+    end if
+    return rs
+end function
+
+// Auto-clean after a jump: LEAVE the uploaded metaxploit.so kit in place (an rkit
+// for later re-entry - rshell goes in it down the line), remove only our transient
+// payload files (incl. the passwd dump), then wipe the victim's log LAST so the
+// scp/build/launch entries from the upload are covered.
+autoCleanJump = function(vc, wdir, cleanAcc, localIp)
+    for n in ["rc_jump.src", "rc_jump", "rc_jump_out.txt"]
         f = vc.File(wdir + "/" + n)
         if f != null then f.delete
     end for
+    print("  <color=#888888>kept metaxploit.so on the victim (" + wdir + ") as an rkit for re-entry; removed the payload + report files.</color>")
+    print("  <color=#888888>auto-clean: wiping the log last (covers the upload entries) ...</color>")
+    state = cleanMachine(cleanAcc, localIp)
+    updateRouteLog(localIp, state)
+    if state == "cleaned" or state == "empty" then
+        print("  <color=#55FF55>log clean - our trace on " + localIp + " is gone.</color>")
+    else
+        print("  <color=#FFAA00>couldn't wipe the log (" + state + ") - route left needs_clean; run 'clean' once a root handle is in hand.</color>")
+    end if
 end function
 
 // Build the exploit PAYLOAD source that runs ON the victim. It metaxploit.load's
@@ -1642,7 +1699,8 @@ buildJumpPayload = function()
     P.push("                        if not pf.is_binary then")
     P.push("                            if pf.has_permission(""r"") == 1 then")
     P.push("                                passwd = pf.get_content")
-    P.push("                                out = out + nl + ""ROOT("" + t + "") via "" + libp + "" :: "" + z")
+    P.push("                                ru = c2.active_user")
+    P.push("                                out = out + nl + ""ACCESS("" + t + "", user="" + ru + "") via "" + libp + "" :: "" + z")
     P.push("                            end if")
     P.push("                        end if")
     P.push("                    end if")
@@ -1650,7 +1708,7 @@ buildJumpPayload = function()
     P.push("                    cc = rcPasswdFile(r)")
     P.push("                    if cc != """" then")
     P.push("                        passwd = cc")
-    P.push("                        out = out + nl + ""ROOT(file) via "" + libp + "" :: "" + z")
+    P.push("                        out = out + nl + ""ACCESS(file) via "" + libp + "" :: "" + z")
     P.push("                    end if")
     P.push("                end if")
     P.push("            end for")
@@ -1729,7 +1787,7 @@ doJumpResult = function(content, localIp, pubIp, wantUser)
         if diag.indexOf("/lib r=0") != null then
             print("  <color=#FFAA00>NOTE: the victim's guest can't read /lib (r=0) - that's the likely blocker for the local-lib route. We may need a less-restricted local user or another escalation path.</color>")
         end if
-        return false
+        return {"ok": false, "creds": [], "reply": ""}
     end if
     entries = parsePasswd(passwd)
     creds = []
@@ -1750,7 +1808,7 @@ doJumpResult = function(content, localIp, pubIp, wantUser)
             if reply == "" and c.pass != "" then reply = c.user + " " + c.pass
         end for
     end if
-    print("  <color=#55FF55>ROOTED the victim locally - read " + creds.len + " credential(s) from its own /etc/passwd.</color>")
+    print("  <color=#55FF55>escalated on the victim - read " + creds.len + " credential(s) from its own /etc/passwd (the ACCESS line above names the user we exploited).</color>")
     if reply != "" then
         tag = "any-user mission"
         if wantUser != "" then tag = "mission user '" + wantUser + "'"
@@ -1760,7 +1818,7 @@ doJumpResult = function(content, localIp, pubIp, wantUser)
     end if
     upsertRoute(pubIp, localIp, "jump local-root", creds, "needs_clean", {"type": "creds", "wantUser": wantUser})
     showCredsWindow(localIp, creds, reply, wantUser)
-    return true
+    return {"ok": true, "creds": creds, "reply": reply}
 end function
 
 doJump = function(pubIp, localIp, wantUser)
@@ -1846,12 +1904,260 @@ doJump = function(pubIp, localIp, wantUser)
     end if
     content = runVictimPayload(vsh, vc, wdir)
     if content == null then
-        tidyJump(vc, wdir)
+        // payload didn't run - still tidy transient files + attempt a log wipe,
+        // and keep metaxploit.so (the kit) in place.
+        globals.lastShell = vsh
+        globals.lastShellIp = localIp
+        globals.lastAccess = {"kind": "shell", "val": vsh, "ip": localIp}
+        autoCleanJump(vc, wdir, globals.lastAccess, localIp)
         return
     end if
-    ok = doJumpResult(content, localIp, pubIp, wantUser)
-    tidyJump(vc, wdir)
-    if ok then print("  <color=#55FF55>done - local root via the jump.</color>")
+    res = doJumpResult(content, localIp, pubIp, wantUser)
+    // Leave a verified victim handle in globals.lastAccess, a REAL root shell where
+    // we can (so 'nuke' and future modules can reuse it without re-exploiting).
+    rootShell = null
+    if res.ok then rootShell = jumpEscalateRoot(vsh, localIp, res.creds)
+    cleanAcc = {"kind": "shell", "val": vsh, "ip": localIp}
+    if rootShell != null then
+        print("  <color=#55FF55>REAL root shell on " + localIp + " - left ready in hand (nuke can reuse it with no re-exploit).</color>")
+        globals.lastShell = rootShell
+        globals.lastShellIp = localIp
+        globals.lastAccess = {"kind": "shell", "val": rootShell, "ip": localIp}
+        cleanAcc = globals.lastAccess
+    else
+        globals.lastShell = vsh
+        globals.lastShellIp = localIp
+        globals.lastAccess = cleanAcc
+    end if
+    autoCleanJump(vc, wdir, cleanAcc, localIp)
+    if res.ok then print("  <color=#55FF55>done - local root via the jump.</color>")
+end function
+
+// ---------- nuke (corrupt-data mission) ------------------------------
+// A corrupt mission = make the victim UNBOOTABLE: be root on the victim ->
+// delete /boot -> silent-clean the log (the delete logs an entry; the box is
+// about to die so this is the last chance) -> reboot -> kernel panic, dead box
+// -> reply to the contract email to claim it. Destructive + irreversible, so
+// everything sits behind a RED two-click confirm. nuke acts ONLY on a verified
+// (local_ip matches) root computer/shell on the victim - never a foothold or a
+// bare file handle. Reuses a verified root handle jump/root/pivot left in
+// globals.lastAccess (no re-exploit).
+BOOT_PATH = "/boot"
+
+// Join up to 6 names for display.
+previewNames = function(names)
+    if names.len == 0 then return "(empty)"
+    shown = []
+    for n in names
+        shown.push(n)
+        if shown.len >= 6 then break
+    end for
+    s = shown.join(", ")
+    if names.len > shown.len then s = s + ", ...(+" + (names.len - shown.len) + ")"
+    return s
+end function
+
+// nuke needs a computer or SHELL (reboot is a computer method - a file handle
+// can't reboot), the VERIFIED victim (local_ip == localIp), root enough to
+// delete /boot. Reuse a held verified victim handle if we have one, else land
+// one. Returns {ok, comp, acc, reused} or {ok:0, msg}.
+getNukeAccess = function(pubIp, localIp)
+    if lastAccess != null and lastAccess.ip == localIp then
+        if lastAccess.kind == "shell" or lastAccess.kind == "computer" then
+            c = accessComputer(lastAccess)
+            if c != null and c.local_ip == localIp then
+                return {"ok": 1, "comp": c, "acc": lastAccess, "reused": true}
+            end if
+        end if
+    end if
+    acc = getAccess(pubIp, localIp)
+    if acc.ok == 0 then return {"ok": 0, "msg": acc.msg}
+    a = {"kind": acc.kind, "val": acc.val, "ip": localIp}
+    if acc.kind == "file" then
+        return {"ok": 0, "msg": "got only a privileged FILE handle (no local_ip to verify, and a file handle can't reboot). nuke needs a root computer/shell ON the victim - run 'jump " + pubIp + " " + localIp + "' (or pivot/root) to land one, then 'nuke' again."}
+    end if
+    c = accessComputer(a)
+    if c == null then return {"ok": 0, "msg": "no computer object from the access."}
+    if c.local_ip != localIp then
+        return {"ok": 0, "msg": "the access landed on local_ip '" + c.local_ip + "', NOT the victim " + localIp + " (likely the foothold). Won't nuke an unverified machine. Run 'jump " + pubIp + " " + localIp + "' to root the victim itself, then 'nuke'."}
+    end if
+    return {"ok": 1, "comp": c, "acc": a, "reused": false}
+end function
+
+// List /boot for the confirm + report whether we can write it (root check).
+bootListing = function(comp)
+    f = comp.File(BOOT_PATH)
+    if f == null then return {"exists": false, "names": [], "writable": false}
+    writable = (f.has_permission("w") == 1)
+    names = []
+    if f.is_folder then
+        kids = []
+        gf = f.get_folders
+        if gf isa list then kids = kids + gf
+        gfi = f.get_files
+        if gfi isa list then kids = kids + gfi
+        for k in kids
+            if k == null then continue
+            names.push(k.name)
+        end for
+    end if
+    return {"exists": true, "names": names, "writable": writable}
+end function
+
+// Delete /boot. Try the folder outright; if it survives, delete its files one by
+// one (the kernel file is what matters) then retry the folder.
+deleteBoot = function(comp)
+    f = comp.File(BOOT_PATH)
+    if f == null then return {"ok": true, "msg": BOOT_PATH + " already gone", "partial": false}
+    res = f.delete
+    if comp.File(BOOT_PATH) == null then return {"ok": true, "msg": "deleted " + BOOT_PATH, "partial": false}
+    killed = []
+    f2 = comp.File(BOOT_PATH)
+    if f2 != null and f2.is_folder then
+        files = f2.get_files
+        if files isa list then
+            for kf in files
+                if kf == null then continue
+                nm = kf.name
+                kf.delete
+                killed.push(nm)
+            end for
+        end if
+    end if
+    f3 = comp.File(BOOT_PATH)
+    retry = ""
+    if f3 != null then
+        rr = f3.delete
+        if typeof(rr) == "string" then retry = rr
+    end if
+    if comp.File(BOOT_PATH) == null then
+        return {"ok": true, "msg": "deleted " + BOOT_PATH + " (removed " + killed.len + " file(s) first)", "partial": false}
+    end if
+    partialOk = killed.len > 0
+    emsg = "couldn't fully remove " + BOOT_PATH
+    if typeof(res) == "string" and res != "" then emsg = emsg + " (" + res + ")"
+    if retry != "" then emsg = emsg + " (retry: " + retry + ")"
+    if partialOk then emsg = emsg + "; but removed file(s): " + killed.join(", ")
+    return {"ok": false, "msg": emsg, "partial": partialOk}
+end function
+
+// Reboot a computer (standard mode - safe mode is refused on remote boxes).
+rebootComp = function(comp)
+    sig = comp.reboot(0)
+    if sig == 1 then return {"ok": true, "msg": "reboot signal emitted"}
+    if typeof(sig) == "string" then return {"ok": false, "msg": sig}
+    if sig == null then return {"ok": false, "msg": "reboot returned null (bad arg / not a computer)"}
+    return {"ok": false, "msg": "unexpected reboot result (" + typeof(sig) + ")"}
+end function
+
+// RED two-click confirm covering the whole destructive sequence. Returns
+// "go" | "cancel" | "nowin".
+confirmNuke = function(ip, names)
+    win = create_window("ReCoil - NUKE " + ip, 540, 420)
+    if win == null then return "nowin"
+    col = win.add_column("cN")
+    col.add_label("h1", "*** NUKE - make " + ip + " permanently unbootable ***")
+    col.add_label("h2", "On the VERIFIED victim " + ip + " this will:")
+    col.add_label("h3", "  1. DELETE " + BOOT_PATH + "  (" + names.len + " item(s): " + previewNames(names) + ")")
+    col.add_label("h4", "  2. SILENT CLEAN /var/system.log  (wipe the delete's trace)")
+    col.add_label("h5", "  3. REBOOT it  ->  Kernel panic, never boots again")
+    col.add_label("h6", "IRREVERSIBLE. Click the red button TWICE to go ahead.")
+    btn = col.add_button("bGo", "NUKE " + ip)
+    btn.set_color("#AA0000")
+    col.add_button("bNo", "Cancel")
+    clicks = 0
+    win.show
+    while true
+        ev = win.wait_event
+        if ev == null then continue
+        if ev.type == "close" then
+            win.close
+            return "cancel"
+        end if
+        if ev.type == "click" and ev.id == "bNo" then
+            win.close
+            return "cancel"
+        end if
+        if ev.type == "click" and ev.id == "bGo" then
+            clicks = clicks + 1
+            if clicks == 1 then
+                btn.set_text("CONFIRM - click again to NUKE " + ip)
+                btn.set_color("#FF3333")
+            else
+                win.close
+                return "go"
+            end if
+        end if
+    end while
+end function
+
+doNuke = function(pubIp, localIp)
+    tgt = localIp
+    if tgt == "" then tgt = pubIp
+    print("<color=#55FFFF>ReCoil nuke @ " + tgt + "</color>  (corrupt mission - make the victim unbootable)")
+    if localIp == "" then
+        print("  <color=#FF5555>nuke needs the victim's LOCAL IP too (the mission email gives it).</color>")
+        print("  usage: nuke <pubIp> <localIp>   (or nuke #N from 'routes')")
+        return
+    end if
+    r = getNukeAccess(pubIp, localIp)
+    if r.ok == 0 then
+        print("  <color=#FF5555>" + r.msg + "</color>")
+        return
+    end if
+    comp = r.comp
+    acc = r.acc
+    if r.reused then
+        print("  <color=#55FF55>reusing a verified root handle already held on " + localIp + ".</color>")
+    else
+        print("  <color=#55FF55>landed a verified " + acc.kind + " on " + localIp + " (local_ip matches).</color>")
+    end if
+    globals.lastAccess = acc
+    bl = bootListing(comp)
+    if not bl.exists then
+        print("  <color=#FFAA00>" + BOOT_PATH + " isn't here - already corrupted? Reboot would still finish it off.</color>")
+    else
+        print("  " + BOOT_PATH + " holds " + bl.names.len + " item(s): " + previewNames(bl.names))
+        if not bl.writable then
+            print("  <color=#FFAA00>No WRITE access to " + BOOT_PATH + " - this handle isn't root enough to delete it.</color>")
+            print("  <color=#888888>Root the victim first ('jump " + pubIp + " " + localIp + "', or pivot/root), then 'nuke'.</color>")
+            return
+        end if
+    end if
+    choice = confirmNuke(localIp, bl.names)
+    if choice == "nowin" then
+        print("  <color=#FF5555>couldn't open a confirm window (inside an ssh process?). Aborting - nuke won't run unconfirmed.</color>")
+        return
+    end if
+    if choice != "go" then
+        print("  <color=#888888>cancelled - nothing was touched.</color>")
+        return
+    end if
+    print("  <color=#FFAA00>deleting " + BOOT_PATH + " ...</color>")
+    dres = deleteBoot(comp)
+    if dres.ok then
+        print("  <color=#55FF55>  " + dres.msg + ".</color>")
+    else
+        print("  <color=#FFAA00>  " + dres.msg + "</color>")
+        if not dres.partial then
+            print("  <color=#FF5555>  nothing was deleted - stopping before the reboot (the box would still boot).</color>")
+            upsertRoute(pubIp, localIp, "nuke", [], "needs_clean", {"type": "corrupt"})
+            return
+        end if
+        print("  <color=#888888>  (the kernel file was removed even though the folder stayed - reboot should still panic)</color>")
+    end if
+    print("  <color=#FFAA00>silent clean - wiping /var/system.log before the reboot (last chance; a dead box can't be re-entered) ...</color>")
+    cleanMachine(acc, localIp)
+    print("  <color=#FFAA00>rebooting " + localIp + " (final step) ...</color>")
+    rb = rebootComp(comp)
+    if rb.ok then
+        print("  <color=#55FF55>  " + rb.msg + " - " + localIp + " should kernel-panic and stay down.</color>")
+        print("  <color=#55FF55>NUKE done. Reply to the contract email with any text to claim the mission.</color>")
+    else
+        print("  <color=#FF5555>  reboot failed: " + rb.msg + "</color>")
+        print("  <color=#888888>  /boot is already gone, so the box dies at its next reboot anyway - retry 'nuke' or reboot it by hand.</color>")
+    end if
+    upsertRoute(pubIp, localIp, "nuke", [], "nuked", {"type": "corrupt"})
 end function
 
 // ---------- command loop ---------------------------------------------
@@ -1885,6 +2191,8 @@ while true
         print("                                shell (when creds only got root on the foothold)")
         print("  jump <pubIp> <localIp> [user]  escalate to root ON the victim (upload")
         print("                                metaxploit, exploit its own local libs - no password)")
+        print("  nuke <pubIp> <localIp>        Corrupt mission: delete /boot, silent-clean")
+        print("                                the log, reboot -> dead box (red 2-click confirm)")
         print("  routes [clear]                list saved routes (remembered across")
         print("                                runs); 'routes clear yes' empties them")
         print("  creds #N / clean #N / root #N recall saved route N from 'routes'")
@@ -2051,6 +2359,26 @@ while true
                     end if
                 end if
                 doJump(jpub, jlip, jwu)
+            end if
+        end if
+    else if cmd == "nuke" or cmd == "corrupt" then
+        if tok.len < 2 then
+            print("usage: nuke <pubIp> <localIp>   (or nuke #N from 'routes')")
+        else
+            ridx = asRouteIndex(tok[1])
+            if ridx > 0 then
+                r = routeByIndex(ridx)
+                if r == null then
+                    print("<color=#FF5555>no route #" + ridx + " - type 'routes' to see them.</color>")
+                else
+                    print("<color=#888888>route #" + ridx + ": " + r.pub + " -> " + r.local + "</color>")
+                    doNuke(r.pub, r.local)
+                end if
+            else
+                npub = tok[1]
+                nlip = ""
+                if tok.len >= 3 and is_valid_ip(tok[2]) == 1 then nlip = tok[2]
+                doNuke(npub, nlip)
             end if
         end if
     else if cmd == "routes" then
