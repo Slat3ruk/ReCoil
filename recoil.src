@@ -1,284 +1,725 @@
-// ReCoil - Main Hub
-// Usage: build then run /bin/recoil
+// =====================================================================
+//  recoil.src  -  Grey Hack / GreyScript  -  ReCoil integrated hack tool
+//  Single-player. Terminal command prompt that pops a window to pick or
+//  review a list, in the spirit of 5hell / Hex.
+//
+//  COMMANDS (type at the ReCoil> prompt):
+//    scan <ip>                 Recon a target: open ports, service + version.
+//    map <ip>                  Recon the LAN behind a public IP: devices, which
+//                              are routers (deeper subnets), and their ports.
+//    creds <pubIp> <localIp> [user]
+//                              MONEY MODULE - farm "get credential" missions.
+//                              The job gives a PUBLIC IP and the victim's
+//                              LOCAL IP (e.g. creds 212.217.103.84 192.168.25.6).
+//                              ReCoil finds the forwarded port that points at
+//                              that local IP and exploits it; if nothing forwards
+//                              there, it BOUNCES through the foothold/router
+//                              (overflow 3rd arg) to reach the victim. Either way
+//                              it verifies it's on the right machine (local_ip),
+//                              reads /etc/passwd, deciphers every hash, then
+//                              opens a window of  user : password  to read off
+//                              into the mission reply. One login is enough.
+//                              [user] filters to one user; else shows all.
+//                              (creds <ip>  with one IP = direct target, no
+//                              LAN check.)
+//    exploit <ip> [localIp]    Just land a shell and report what you got.
+//    clean [pubIp] [localIp]   Show, then wipe, /var/system.log on the target
+//                              (overwrites it; needs write access = usually root).
+//                              No args = the last machine you accessed.
+//    ports                     Reprint the last scan.
+//    info                      Show current target / last shell.
+//    help                      This list.   clear   exit
+//
+//  LAUNCH ARGS:
+//    recoil               Open the prompt.
+//    recoil -h|--help     Print this summary and exit (before loading libs).
+//
+//  NEEDS: metaxploit.so and crypto.so next to this script or in /lib
+//  (install them with the hackshop tool). Exploiting/reading passwd needs
+//  enough access on the target - a stock service overflow usually gives it.
+//
+//  NOTE: the metaxploit exploit chain (net_use -> dump_lib -> scan ->
+//  scan_address -> overflow) is built from the official GreyScript API
+//  reference and is NEW to this toolkit - test on your build; the in-game
+//  manual is ground truth. scan/ports use already-proven APIs.
+// =====================================================================
 
-// --- Module imports (bundled at compile time by greybel-vs) ---
-#include "rc_scan.src"
-#include "rc_secure.src"
-#include "rc_server.src"
-#include "rc_exploit.src"
-#include "rc_pivot.src"
-#include "rc_ops.src"
+RECOIL_VERSION = "2.2"
 
-// --- ReCoil colour palette (shared with all modules) ---
-R = "<color=#FF4444><b>"
-G = "<color=#00FF88><b>"
-Y = "<color=#FFCC00><b>"
-C = "<color=#00CCFF><b>"
-W = "<color=#FFFFFF><b>"
-D = "<color=#888888>"
-X = "</color></b>"
-DIV = D + "  --------------------------------" + X
+// ---------- command-line arguments (handled BEFORE loading libs) ----------
+arg0 = ""
+if params.len > 0 then arg0 = params[0].lower
+if arg0 == "-h" or arg0 == "--help" or arg0 == "-help" or arg0 == "help" then
+    print("ReCoil v" + RECOIL_VERSION + " - Grey Hack integrated hacking tool")
+    print("")
+    print("A terminal prompt (ReCoil>) that pops a window to review a list.")
+    print("Type one of these commands:")
+    print("  scan <ip>                      Open ports, service + version.")
+    print("  map <ip>                       The LAN behind a public IP: devices,")
+    print("                                 which are deeper subnets, their ports.")
+    print("  creds <pubIp> <localIp> [user] Farm get-credential missions - exploit")
+    print("                                 (bouncing through the LAN if needed),")
+    print("                                 read /etc/passwd, decipher, show a window.")
+    print("  exploit <ip> [localIp]         Land a shell and report what you got.")
+    print("  clean [pubIp] [localIp]        Show + wipe /var/system.log on target.")
+    print("  ports   info   help   clear   exit")
+    print("")
+    print("Needs metaxploit.so and crypto.so next to this script or in /lib")
+    print("(install them with the hackshop tool).")
+    exit("")
+end if
 
-// --- Shared progress bar (available to all imported modules) ---
-progress_bar = function(current, total, width)
-    if total <= 0 then return ""
-    pct    = floor((current / total) * 100)
-    filled = floor((current / total) * width)
-    empty  = width - filled
-    bar    = ""
-    for i in range(1, filled)
-        bar = bar + char(9608)
-    end for
-    for i in range(1, empty)
-        bar = bar + char(9617)
-    end for
-    return D + "  [" + X + G + bar + X + D + "] " + X + Y + pct + "%" + X
+// ---------- load libraries -------------------------------------------
+loadLib = function(name)
+    lib = include_lib(current_path + "/" + name)
+    if lib == null then lib = include_lib("/lib/" + name)
+    return lib
 end function
 
-// --- Banner ---
-print_banner = function()
-    clear_screen
-    print("")
-    print(G + "  ██████╗ ███████╗ ██████╗ ██████╗ ██╗██╗" + X)
-    print(G + "  ██╔══██╗██╔════╝██╔════╝██╔═══██╗██║██║" + X)
-    print(G + "  ██████╔╝█████╗  ██║     ██║   ██║██║██║" + X)
-    print(G + "  ██╔══██╗██╔══╝  ██║     ██║   ██║██║██║" + X)
-    print(G + "  ██║  ██║███████╗╚██████╗╚██████╔╝██║███████╗" + X)
-    print(G + "  ╚═╝  ╚═╝╚══════╝ ╚═════╝ ╚═════╝ ╚═╝╚══════╝" + X)
-    print("")
-    print(D + "  --------------------------------" + X + Y + " v1.0 " + X + D + "--------------------------------" + X)
-    myPC   = get_shell.host_computer
-    localIP = myPC.local_ip
-    pubIP   = myPC.public_ip
-    if localIP == "0.0.0.0" or localIP == null then localIP = D + "n/a (root shell)" + X
-    if pubIP == "0.0.0.0" or pubIP == null then pubIP = D + "n/a" + X
-    print(W + "  user    " + X + C + active_user + X)
-    print(W + "  host    " + X + C + localIP + X + D + "  (" + X + C + pubIP + X + D + ")" + X)
-    srvStatus = get_shell.ping(SERVER_IP)
-    if srvStatus == 1 then
-        print(W + "  proxy   " + X + C + SERVER_IP + X + G + "  ● online" + X)
-    else
-        print(W + "  proxy   " + X + C + SERVER_IP + X + R + "  ● offline" + X)
+metax = loadLib("metaxploit.so")
+crypto = loadLib("crypto.so")
+comp = get_shell.host_computer
+
+if metax == null then
+    print("<color=#FF5555>metaxploit.so not found.</color> Put it next to this script or in /lib")
+    print("(install it with the hackshop tool), then run ReCoil again.")
+    exit("")
+end if
+if crypto == null then
+    print("<color=#FFAA00>Warning: crypto.so not found - the creds module can't decipher without it.</color>")
+    print("Install it with the hackshop tool for credential farming.")
+end if
+
+// ---------- module-level state (top level = global) ------------------
+targetIp = ""        // last scanned ip
+scanRows = []        // list of maps {num, service, version, closed}
+lastShell = null     // a shell object landed by exploit/creds
+lastShellIp = ""
+lastAccess = null    // {kind, val, ip} of the last machine we gained access to
+
+// ---------- small helpers --------------------------------------------
+pad = function(s, n)
+    s = "" + s
+    while s.len < n
+        s = s + " "
+    end while
+    return s
+end function
+
+isErr = function(v)
+    // treat a returned string from an action API as an error/message
+    return typeof(v) == "string"
+end function
+
+// first token of a "service version" string, and the rest
+splitFirst = function(s)
+    sp = s.indexOf(" ")
+    if sp == null then return [s, ""]
+    return [s[:sp], s[sp + 1:]]
+end function
+
+// ---------- recon ----------------------------------------------------
+// Returns a list of row maps, or a string error message.
+doScan = function(ip)
+    router = get_router(ip)
+    if router == null then return "No route to " + ip + " (host offline or bad IP)."
+    ports = used_ports(router)
+    if ports == null then return "Couldn't read ports on " + ip + "."
+    if typeof(ports) == "string" then return ports
+    rows = []
+    for p in ports
+        num = port_number(p)
+        info = port_info(router, p)
+        svc = "?"
+        ver = ""
+        if info != null and typeof(info) == "string" then
+            parts = splitFirst(info)
+            svc = parts[0]
+            ver = parts[1]
+        end if
+        closed = false
+        if p.is_closed then closed = true
+        rows.push({"num": num, "service": svc, "version": ver, "closed": closed})
+    end for
+    return rows
+end function
+
+printScan = function(ip, rows)
+    print("<color=#55FFFF>Target " + ip + "</color>  -  " + rows.len + " port(s)")
+    print(pad("PORT", 7) + pad("SERVICE", 16) + pad("VERSION", 12) + "STATUS")
+    print("-------------------------------------------------")
+    for r in rows
+        st = "open"
+        if r.closed then st = "closed"
+        print(pad(r.num, 7) + pad(r.service, 16) + pad(r.version, 12) + st)
+    end for
+end function
+
+// ---------- exploit engine -------------------------------------------
+// Scan one metaLib and return a list of {addr, zone} overflow pairs with no
+// argument requirement (the `*` ones need an arg - skipped for auto-exploit).
+scanPairs = function(mlib)
+    pairs = []
+    addrs = metax.scan(mlib)
+    if addrs == null or typeof(addrs) != "list" then return pairs
+    for addr in addrs
+        sa = metax.scan_address(mlib, addr)
+        if sa == null or typeof(sa) != "string" then continue
+        segs = sa.split("Unsafe check: ")   // ": " and " " are literal to regex
+        for seg in segs
+            if seg.indexOf("*") != null then continue   // needs an argument - skip
+            ls = seg.indexOf("<b>")
+            if ls == null then continue
+            le = seg.indexOf("</b>")
+            if le == null then continue
+            zone = seg[ls + 3:le]
+            if zone == "" then continue
+            // Priority: try vulns that tend to yield a shell/computer BEFORE the
+            // ones that just toggle a firewall or reset a password (which change
+            // the target without giving access). Lower prio = tried first.
+            prio = 1
+            low = seg.lower
+            if low.indexOf("firewall") != null or low.indexOf("password") != null then prio = 2
+            pairs.push({"addr": addr, "zone": zone, "prio": prio})
+        end for
+    end for
+    if pairs.len > 1 then pairs.sort("prio")
+    return pairs
+end function
+
+// Direct overflow: return {kind, val} for the first pair that lands an object.
+exploitLib = function(mlib)
+    for pr in scanPairs(mlib)
+        res = mlib.overflow(pr.addr, pr.zone)
+        rt = typeof(res)
+        if rt == "shell" or rt == "computer" or rt == "file" then
+            return {"kind": rt, "val": res}
+        end if
+    end for
+    return null
+end function
+
+// Bounce: overflow with lanIp as the 3rd arg to reach a device BEHIND mlib's
+// host (through the router/foothold). Return {kind, val} only if it lands on
+// the machine whose local IP == lanIp.
+bounceLib = function(mlib, lanIp)
+    for pr in scanPairs(mlib)
+        res = mlib.overflow(pr.addr, pr.zone, lanIp)
+        rt = typeof(res)
+        if rt != "computer" and rt != "shell" then continue
+        c = res
+        if rt == "shell" then c = res.host_computer
+        if c != null and c.local_ip == lanIp then return {"kind": rt, "val": res}
+    end for
+    return null
+end function
+
+// Land access behind pubIp, on the machine whose local IP == localIp
+// (when localIp is given). Returns {ok:1, kind, val} or {ok:0, msg}.
+getAccess = function(pubIp, localIp)
+    router = get_router(pubIp)
+    if router == null then return {"ok": 0, "msg": "No route to " + pubIp + "."}
+    ports = used_ports(router)
+    cands = []        // {num, lanip}
+    if ports != null and typeof(ports) == "list" then
+        for p in ports
+            if p.is_closed then continue
+            cands.push({"num": port_number(p), "lanip": p.get_lan_ip})
+        end for
     end if
-    print(DIV)
-    print(D + "  recon  " + X + W + "scan  whois  nslookup" + X)
-    print(D + "  attack " + X + W + "exploit  shells  use  drop" + X)
-    print(D + "  move   " + X + W + "pivot  pull  push  creds" + X)
-    print(D + "  ops    " + X + W + "clean  persist  backdoors" + X)
-    print(D + "  local  " + X + W + "secure  server  wifi" + X)
-    print(DIV)
-    print(D + "  type " + X + W + "help" + X + D + " for details   " + X + W + "exit" + X + D + " to quit" + X)
-    print("")
+
+    directPorts = []
+    if localIp != "" then
+        // Show the forward map, then try only ports that point at the target
+        // (or whose destination is unknown) so we never land on the wrong box.
+        print("  forwarded ports on " + pubIp + ":")
+        for c in cands
+            dst = c.lanip
+            if dst == null then dst = "?"
+            mark = ""
+            if c.lanip == localIp then mark = "   <- target"
+            print("    " + pad(c.num, 7) + " -> " + dst + mark)
+        end for
+        for c in cands
+            if c.lanip == localIp then directPorts.push(c)
+        end for
+        for c in cands
+            if c.lanip == null then directPorts.push(c)   // unknown dest, try after
+        end for
+    else
+        directPorts = cands
+        directPorts.push({"num": 0, "lanip": null})   // kernel router fallback
+    end if
+
+    // Stage 1: direct exploit on a forwarded port (or any port when no localIp).
+    for c in directPorts
+        num = c.num
+        label = "port " + num
+        if num == 0 then label = "kernel router"
+        print("  trying " + label + " ...")
+        sess = metax.net_use(pubIp, num)
+        if sess == null then continue
+        mlib = sess.dump_lib
+        if mlib == null then continue
+        hit = exploitLib(mlib)
+        if hit == null then continue
+        rcomp = accessComputer(hit)
+        if localIp != "" and rcomp != null then
+            lip = rcomp.local_ip
+            if lip != localIp then
+                print("  <color=#FFAA00>landed on " + lip + ", not " + localIp + " - wrong machine, skipping</color>")
+                continue
+            end if
+        end if
+        print("  <color=#55FF55>exploit landed via " + label + " (" + hit.kind + ")</color>")
+        return {"ok": 1, "kind": hit.kind, "val": hit.val}
+    end for
+
+    if localIp == "" then
+        return {"ok": 0, "msg": "No working exploit found on " + pubIp + "."}
+    end if
+
+    // Stage 2: BOUNCE - no forwarded port points at the victim. Reach it THROUGH
+    // the public router's lib and each forwarded service's lib (overflow 3rd arg).
+    print("  no direct forward to " + localIp + " - bouncing through the foothold...")
+    bLibs = []
+    s0 = metax.net_use(pubIp, 0)
+    if s0 != null then
+        m0 = s0.dump_lib
+        if m0 != null then bLibs.push({"lib": m0, "via": "kernel router"})
+    end if
+    for c in cands
+        s = metax.net_use(pubIp, c.num)
+        if s == null then continue
+        m = s.dump_lib
+        if m != null then bLibs.push({"lib": m, "via": "port " + c.num})
+    end for
+    for bl in bLibs
+        print("  bouncing via " + bl.via + " -> " + localIp + " ...")
+        hit = bounceLib(bl.lib, localIp)
+        if hit != null then
+            print("  <color=#55FF55>bounce reached " + localIp + " (" + hit.kind + ")</color>")
+            return {"ok": 1, "kind": hit.kind, "val": hit.val}
+        end if
+    end for
+    return {"ok": 0, "msg": "Couldn't reach " + localIp + " by a single bounce - it's likely 2+ hops deep. Run 'map " + pubIp + "' to see the path; a multi-hop pivot is the next build."}
 end function
 
-// --- Help ---
-print_help = function()
-    print("")
-    print(G + "  [ ReCoil ] " + X + W + "Commands" + X)
-    print(DIV)
-    print(Y + "  scan" + X + D + "          — map all devices + ports on the LAN" + X)
-    print(Y + "  whois [ip]" + X + D + "    — get public info on an IP" + X)
-    print(Y + "  nslookup [h]" + X + D + "  — resolve a hostname to IP" + X)
-    print(Y + "  secure" + X + D + "        — audit and harden this machine" + X)
-    print(Y + "  server" + X + D + "        — manage and harden proxy server" + X)
-    print(Y + "  exploit [ip]" + X + D + "  — scan and exploit a target" + X)
-    print(Y + "  shells" + X + D + "        — list active shell buffer" + X)
-    print(Y + "  use [n]" + X + D + "             — interact with buffered shell" + X)
-    print(Y + "  drop [n]" + X + D + "            — remove shell from buffer" + X)
-    print(Y + "  pivot [n] [ip]" + X + D + "      — SSH to target through buffer[n]" + X)
-    print(Y + "  pull [n] [path]" + X + D + "     — download file from buffer[n]" + X)
-    print(Y + "  push [n] [src] [dst]" + X + D + " — upload file to buffer[n]" + X)
-    print(Y + "  creds" + X + D + "               — list stored credentials" + X)
-    print(Y + "  clean [n]" + X + D + "           — wipe your traces from buffer[n]" + X)
-    print(Y + "  persist [n]" + X + D + "         — plant backdoor user on buffer[n]" + X)
-    print(Y + "  backdoors" + X + D + "           — list planted backdoors this session" + X)
-    print(Y + "  wifi" + X + D + "          — launch wifi suite in a new terminal" + X)
-    print(Y + "  clear" + X + D + "         — redraw the banner" + X)
-    print(Y + "  help" + X + D + "          — this list" + X)
-    print(Y + "  exit / q" + X + D + "      — quit ReCoil" + X)
-    print(DIV)
-    print("")
+// Resolve a landed result to a computer object, or null.
+accessComputer = function(acc)
+    if acc.kind == "computer" then return acc.val
+    if acc.kind == "shell" then return acc.val.host_computer
+    if acc.kind == "file" then return null
+    return null
 end function
 
-// ============================================================
-// MAIN LOOP
-// ============================================================
-print_banner
+// ---------- credential module ----------------------------------------
+// Parse /etc/passwd content -> list of {user, hash}
+parsePasswd = function(content)
+    out = []
+    lines = content.split(char(10))
+    for line in lines
+        if line == "" then continue
+        f = line.split(":")
+        if f.len < 2 then continue
+        user = f[0]
+        hash = f[1]   // Grey Hack /etc/passwd line = user:encryptedPassword
+        if user == "" or hash == "" then continue
+        out.push({"user": user, "hash": hash})
+    end for
+    return out
+end function
+
+// Show recovered creds in a window to read off for the mission.
+showCredsWindow = function(ip, creds, reply)
+    win = create_window("ReCoil - credentials @ " + ip, 460, 380)
+    if win == null then
+        // no window (e.g. inside an ssh encryption process) - fall back to terminal
+        print("Recovered credentials:")
+        for c in creds
+            print("  " + c.user + " : " + c.pass)
+        end for
+        return
+    end if
+    col = win.add_column("cCreds")
+    col.add_label("lHdr", "Recovered from " + ip + "  (" + creds.len + " user(s))")
+    if reply != "" then
+        col.add_label("lReply", "Mission reply (user + password):")
+        col.add_input("iReply", reply, 0)   // selectable field, easy to copy
+    end if
+    col.add_label("lList", "All users on this machine:")
+    i = 0
+    for c in creds
+        shown = c.pass
+        if shown == "" then shown = "<not deciphered>"
+        col.add_label("l" + i, "  " + c.user + "  :  " + shown)
+        i = i + 1
+        if i >= 32 then break   // widget budget
+    end for
+    btnClose = col.add_button("bClose", "Close")
+    win.show
+    while true
+        ev = win.wait_event
+        if ev == null then continue
+        if ev.type == "close" then return
+        if ev.type == "click" and ev.id == "bClose" then
+            win.close
+            return
+        end if
+    end while
+end function
+
+doCreds = function(pubIp, localIp, wantUser)
+    if crypto == null then
+        print("<color=#FF5555>crypto.so not loaded - can't decipher. Install it first.</color>")
+        return
+    end if
+    tgt = pubIp
+    if localIp != "" then tgt = localIp + " behind " + pubIp
+    print("<color=#55FFFF>ReCoil creds @ " + tgt + "</color>")
+    acc = getAccess(pubIp, localIp)
+    if acc.ok == 0 then
+        print("  <color=#FF5555>" + acc.msg + "</color>")
+        return
+    end if
+    rcomp = accessComputer(acc)
+    if rcomp == null then
+        print("  <color=#FF5555>Landed a " + acc.kind + " but couldn't get a computer handle.</color>")
+        return
+    end if
+    shownIp = localIp
+    if shownIp == "" then shownIp = pubIp
+    globals.lastAccess = {"kind": acc.kind, "val": acc.val, "ip": shownIp}
+    if acc.kind == "shell" then
+        globals.lastShell = acc.val
+        globals.lastShellIp = shownIp
+    end if
+    pf = rcomp.File("/etc/passwd")
+    if pf == null then
+        print("  <color=#FF5555>/etc/passwd not found or no access (may need root).</color>")
+        return
+    end if
+    if pf.is_binary then
+        print("  <color=#FF5555>/etc/passwd is binary/unreadable here.</color>")
+        return
+    end if
+    if not pf.has_permission("r") then
+        print("  <color=#FFAA00>No read access to /etc/passwd on this login - needs root/priv-esc (future module).</color>")
+        return
+    end if
+    content = pf.get_content
+    if content == null or typeof(content) != "string" then
+        print("  <color=#FF5555>Couldn't read /etc/passwd (no read access - may need root).</color>")
+        return
+    end if
+    entries = parsePasswd(content)
+    if entries.len == 0 then
+        print("  <color=#FFAA00>/etc/passwd had no parseable entries.</color>")
+        return
+    end if
+    creds = []
+    firstGood = null
+    for e in entries
+        if wantUser != "" and e.user != wantUser then continue
+        pw = crypto.decipher(e.hash)
+        if pw == null or typeof(pw) != "string" then pw = ""
+        creds.push({"user": e.user, "pass": pw})
+        if firstGood == null and pw != "" then firstGood = {"user": e.user, "pass": pw}
+        marker = pw
+        if marker == "" then marker = "<not deciphered>"
+        print("  " + pad(e.user, 16) + " " + marker)
+    end for
+    if creds.len == 0 then
+        print("  <color=#FFAA00>No matching user '" + wantUser + "' in /etc/passwd.</color>")
+        return
+    end if
+    reply = ""
+    if firstGood != null then
+        reply = firstGood.user + " " + firstGood.pass
+        print("  <color=#55FF55>Reply (one login is enough): " + reply + "</color>")
+    end if
+    showCredsWindow(shownIp, creds, reply)
+    print("  <color=#55FF55>done - " + creds.len + " credential(s).</color>")
+end function
+
+// ---------- exploit command ------------------------------------------
+doExploit = function(ip, localIp)
+    tgt = ip
+    if localIp != "" then tgt = localIp + " behind " + ip
+    print("<color=#55FFFF>ReCoil exploit @ " + tgt + "</color>")
+    acc = getAccess(ip, localIp)
+    if acc.ok == 0 then
+        print("  <color=#FF5555>" + acc.msg + "</color>")
+        return
+    end if
+    shownIp = localIp
+    if shownIp == "" then shownIp = ip
+    globals.lastAccess = {"kind": acc.kind, "val": acc.val, "ip": shownIp}
+    print("  <color=#55FF55>Got a " + acc.kind + " on " + shownIp + ".</color>")
+    if acc.kind == "shell" then
+        globals.lastShell = acc.val
+        globals.lastShellIp = shownIp
+        print("  Shell stored. (A future build can drop you straight into it.)")
+    else if acc.kind == "computer" then
+        nm = acc.val.get_name
+        print("  Computer: " + nm)
+    end if
+end function
+
+// ---------- network map ----------------------------------------------
+// Recon the LAN behind a public IP: the router, its devices, which of them
+// are routers (deeper subnets), and each device's open ports. Deeper subnets
+// can only be fully mapped from a foothold inside them.
+// First three octets of an IP, by char-scan (split(".") is regex - unsafe).
+subnetOf = function(ip)
+    dots = 0
+    out = ""
+    for ch in ip
+        if ch == "." then
+            dots = dots + 1
+            if dots == 3 then return out
+        end if
+        out = out + ch
+    end for
+    return out
+end function
+
+doMap = function(ip)
+    router = get_router(ip)
+    if router == null then
+        print("<color=#FF5555>No route to " + ip + ".</color>")
+        return
+    end if
+    selfIp = router.local_ip
+    print("<color=#55FFFF>Network behind " + ip + "</color>")
+    print("  router: local " + selfIp + "   public " + router.public_ip)
+    devs = router.devices_lan_ip
+    if devs == null or typeof(devs) != "list" then
+        print("  (no LAN devices listed - map from a foothold inside the LAN)")
+        return
+    end if
+    selfSub = subnetOf(selfIp)
+    print("  LAN devices (" + devs.len + "):")
+    print("    " + pad("IP", 16) + pad("TYPE", 12) + "PORTS")
+    anyDeeper = false
+    for d in devs
+        t = "device"
+        if d == selfIp then
+            t = "this router"
+        else if subnetOf(d) != selfSub then
+            t = "-> subnet"       // bridges to another subnet (victim may be behind it)
+            anyDeeper = true
+        else if get_router(d) != null then
+            t = "router"          // a reachable router = deeper subnet
+            anyDeeper = true
+        end if
+        portStr = ""
+        dp = device_ports(router, d)
+        if dp != null and typeof(dp) == "list" then
+            nums = []
+            for p in dp
+                nums.push(port_number(p))
+            end for
+            if nums.len > 0 then portStr = nums.join(",")
+        else if typeof(dp) == "string" then
+            portStr = "(" + dp + ")"
+        end if
+        print("    " + pad(d, 16) + pad(t, 12) + portStr)
+    end for
+    if anyDeeper then
+        print("  A '-> subnet' / 'router' row leads to a deeper subnet - the victim may sit behind it.")
+    else
+        print("  All devices are on this one subnet.")
+    end if
+end function
+
+// ---------- log cleaner ----------------------------------------------
+LOG_PATH = "/var/system.log"
+
+// Show, then empty, /var/system.log on one computer; verify by re-reading so
+// "cleaned" is only printed when the log is actually empty afterwards.
+cleanMachine = function(comp, label)
+    lf = comp.File(LOG_PATH)
+    if lf == null then
+        print("  " + label + ": no " + LOG_PATH + " (nothing to clean).")
+        return
+    end if
+    // Show what's there first, so one run reveals what a bounce leaves behind.
+    before = ""
+    if not lf.is_binary and lf.has_permission("r") then
+        before = lf.get_content
+        if before == null then before = ""
+    end if
+    nLines = 0
+    if before != "" then nLines = before.split(char(10)).len
+    print("  <color=#55FFFF>" + label + "</color>  " + LOG_PATH + "  (" + nLines + " line(s))")
+    if before != "" then
+        shown = before
+        if shown.len > 1000 then shown = shown[:1000] + " ...[truncated]"
+        print(shown)
+    else
+        print("    (empty or unreadable)")
+    end if
+    // Empty it (overwrite - more reliable than delete; protected files refuse delete).
+    if not lf.has_permission("w") then
+        print("  <color=#FFAA00>  can't clean " + label + " - no write access to the log (needs root).</color>")
+        return
+    end if
+    res = lf.set_content("")
+    if typeof(res) == "string" and res.len > 0 then   // non-empty string = error
+        print("  <color=#FF5555>  clean failed on " + label + ": " + res + "</color>")
+        return
+    end if
+    // Verify by re-reading.
+    lf2 = comp.File(LOG_PATH)
+    after = ""
+    if lf2 != null then
+        after = lf2.get_content
+        if after == null then after = ""
+    end if
+    if after == "" then
+        print("  <color=#55FF55>  cleaned " + label + " - log is now empty.</color>")
+    else
+        aLines = after.split(char(10)).len
+        print("  <color=#FFAA00>  emptied " + label + ", but the log already shows " + aLines + " new line(s) (likely this very action):</color>")
+        sh = after
+        if sh.len > 400 then sh = sh[:400] + " ...[truncated]"
+        print(sh)
+    end if
+end function
+
+doClean = function(pubIp, localIp)
+    acc = null
+    label = ""
+    if pubIp == "" then
+        if lastAccess == null then
+            print("<color=#FFAA00>No target yet - run creds/exploit first, or: clean <pubIp> <localIp></color>")
+            return
+        end if
+        acc = lastAccess
+        label = acc.ip
+        print("<color=#55FFFF>ReCoil clean @ " + label + " (last target)</color>")
+    else
+        label = localIp
+        if label == "" then label = pubIp
+        print("<color=#55FFFF>ReCoil clean @ " + label + "</color>")
+        a = getAccess(pubIp, localIp)
+        if a.ok == 0 then
+            print("  <color=#FF5555>" + a.msg + "</color>")
+            return
+        end if
+        acc = {"kind": a.kind, "val": a.val, "ip": label}
+        globals.lastAccess = acc
+    end if
+    comp = accessComputer(acc)
+    if comp == null then
+        print("  <color=#FF5555>No computer handle to clean (got a " + acc.kind + ").</color>")
+        return
+    end if
+    cleanMachine(comp, label)
+    print("  <color=#888888>only this machine is cleaned - routers on the path keep their own logs (route-wide cleaning + priv-esc come next).</color>")
+end function
+
+// ---------- command loop ---------------------------------------------
+print("<color=#55FFFF>ReCoil v" + RECOIL_VERSION + "</color> - integrated hack tool. Type 'help' for commands, 'exit' to quit.")
 
 while true
-    cmd = user_input(G + "  recoil" + X + D + " > " + X).trim
+    line = user_input("ReCoil> ")
+    if line == null then line = ""
+    line = line.trim
+    if line == "" then continue
+    tok = line.split(" ")
+    cmd = tok[0].lower
 
-    if cmd == "" then continue
-
-    // --- scan ---
-    if cmd == "scan" then
-        print("")
-        print(G + "  [ ReCoil ] " + X + W + "IP Scanner" + X)
-        print(DIV)
-        rc_scan
-        print("")
-
-    // --- exploit ---
-    else if cmd.indexOf("exploit") == 0 then
-        parts = cmd.split(" ")
-        ip = ""
-        if parts.len > 1 then ip = parts[1]
-        print("")
-        rc_exploit(ip)
-
-    // --- shells ---
-    else if cmd == "shells" then
-        print("")
-        rc_shells
-        print("")
-
-    // --- use ---
-    else if cmd.indexOf("use") == 0 then
-        parts = cmd.split(" ")
-        idx = ""
-        if parts.len > 1 then idx = parts[1]
-        print("")
-        rc_use(idx)
-
-    // --- drop ---
-    else if cmd.indexOf("drop") == 0 then
-        parts = cmd.split(" ")
-        idx = ""
-        if parts.len > 1 then idx = parts[1]
-        print("")
-        rc_drop(idx)
-        print("")
-
-    // --- clean ---
-    else if cmd.indexOf("clean") == 0 then
-        parts = cmd.split(" ")
-        idx = ""
-        if parts.len > 1 then idx = parts[1]
-        print("")
-        rc_clean(idx)
-
-    // --- persist ---
-    else if cmd.indexOf("persist") == 0 then
-        parts = cmd.split(" ")
-        idx = ""
-        if parts.len > 1 then idx = parts[1]
-        print("")
-        rc_persist(idx)
-
-    // --- backdoors ---
-    else if cmd == "backdoors" then
-        print("")
-        rc_backdoors
-        print("")
-
-    // --- pivot ---
-    else if cmd.indexOf("pivot") == 0 then
-        parts = cmd.split(" ")
-        idx = ""
-        ip = ""
-        if parts.len > 1 then idx = parts[1]
-        if parts.len > 2 then ip = parts[2]
-        print("")
-        rc_pivot(idx, ip)
-
-    // --- pull ---
-    else if cmd.indexOf("pull") == 0 then
-        parts = cmd.split(" ")
-        idx = ""
-        path = ""
-        if parts.len > 1 then idx = parts[1]
-        if parts.len > 2 then path = parts[2]
-        print("")
-        rc_pull(idx, path)
-
-    // --- push ---
-    else if cmd.indexOf("push") == 0 then
-        parts = cmd.split(" ")
-        idx = ""
-        localPath = ""
-        remotePath = "/tmp"
-        if parts.len > 1 then idx = parts[1]
-        if parts.len > 2 then localPath = parts[2]
-        if parts.len > 3 then remotePath = parts[3]
-        print("")
-        rc_push(idx, localPath, remotePath)
-
-    // --- creds ---
+    if cmd == "exit" or cmd == "quit" then
+        print("bye.")
+        break
+    else if cmd == "help" or cmd == "?" then
+        print("Commands:")
+        print("  scan <ip>                     recon: open ports, service + version")
+        print("  map <ip>                      recon the LAN behind a public IP")
+        print("  creds <pubIp> <localIp> [user]  exploit the right machine (bounces")
+        print("                                through the LAN) -> decipher (window)")
+        print("  exploit <ip> [localIp]        land a shell and report")
+        print("  clean [pubIp] [localIp]       show + wipe /var/system.log on the")
+        print("                                target (no args = last target)")
+        print("  ports                         reprint last scan")
+        print("  info                current target / last shell")
+        print("  clear               clear screen")
+        print("  exit                quit")
+    else if cmd == "clear" or cmd == "cls" then
+        clear_screen
+    else if cmd == "scan" then
+        if tok.len < 2 then
+            print("usage: scan <ip>")
+        else
+            res = doScan(tok[1])
+            if typeof(res) == "string" then
+                print("<color=#FF5555>" + res + "</color>")
+            else
+                globals.targetIp = tok[1]
+                globals.scanRows = res
+                printScan(tok[1], res)
+            end if
+        end if
+    else if cmd == "map" then
+        if tok.len < 2 then
+            print("usage: map <ip>")
+        else
+            doMap(tok[1])
+        end if
+    else if cmd == "ports" then
+        if scanRows.len == 0 then
+            print("no scan yet - run: scan <ip>")
+        else
+            printScan(targetIp, scanRows)
+        end if
     else if cmd == "creds" then
-        print("")
-        rc_creds
-        print("")
-
-    // --- secure ---
-    else if cmd == "secure" then
-        print("")
-        rc_secure
-        print("")
-
-    // --- server ---
-    else if cmd == "server" then
-        print("")
-        rc_server
-        print("")
-
-    // --- whois ---
-    else if cmd.indexOf("whois") == 0 then
-        parts = cmd.split(" ")
-        if parts.len < 2 then
-            print(R + "  [!] usage: whois [ip]" + X)
+        if tok.len < 2 then
+            print("usage: creds <pubIp> <localIp> [user]   (or: creds <ip> [user])")
         else
-            ip     = parts[1]
-            result = whois(ip)
-            print("")
-            if result == null or result == "" then
-                print(R + "  [!] No result for " + ip + X)
-            else
-                print(G + "  [ whois ] " + X + C + ip + X)
-                print(DIV)
-                for line in result.split(char(10))
-                    print(D + "  " + X + line)
-                end for
+            pub = tok[1]
+            lip = ""
+            wu = ""
+            if tok.len >= 3 then
+                if is_valid_ip(tok[2]) == 1 then
+                    lip = tok[2]
+                    if tok.len >= 4 then wu = tok[3]
+                else
+                    wu = tok[2]
+                end if
             end if
-            print("")
+            doCreds(pub, lip, wu)
         end if
-
-    // --- nslookup ---
-    else if cmd.indexOf("nslookup") == 0 then
-        parts = cmd.split(" ")
-        if parts.len < 2 then
-            print(R + "  [!] usage: nslookup [hostname]" + X)
+    else if cmd == "exploit" then
+        if tok.len < 2 then
+            print("usage: exploit <ip> [localIp]")
         else
-            host   = parts[1]
-            result = nslookup(host)
-            print("")
-            if result == null or result == "" then
-                print(R + "  [!] Could not resolve: " + host + X)
-            else
-                print(G + "  [+] " + X + C + host + X + D + "  ->  " + X + Y + result + X)
-            end if
-            print("")
+            lip = ""
+            if tok.len >= 3 and is_valid_ip(tok[2]) == 1 then lip = tok[2]
+            doExploit(tok[1], lip)
         end if
-
-    // --- wifi ---
-    else if cmd == "wifi" then
-        print(D + "  [*] launching wifi suite..." + X)
-        get_shell.launch("/bin/wifi")
-
-    // --- clear / banner ---
-    else if cmd == "clear" then
-        print_banner
-
-    // --- help ---
-    else if cmd == "help" then
-        print_help
-
-    // --- exit ---
-    else if cmd == "exit" or cmd == "q" then
-        print(D + "  [*] exiting ReCoil." + X)
-        print("")
-        exit()
-
+    else if cmd == "clean" then
+        if tok.len < 2 then
+            doClean("", "")
+        else
+            cpub = tok[1]
+            clip = ""
+            if tok.len >= 3 and is_valid_ip(tok[2]) == 1 then clip = tok[2]
+            doClean(cpub, clip)
+        end if
+    else if cmd == "info" then
+        if targetIp == "" then
+            print("target: (none)")
+        else
+            print("target: " + targetIp + "  (" + scanRows.len + " ports scanned)")
+        end if
+        if lastShell == null then
+            print("shell:  (none)")
+        else
+            print("shell:  held on " + lastShellIp)
+        end if
     else
-        print(D + "  [?] unknown command — type " + X + W + "help" + X)
+        print("unknown command '" + cmd + "' - type 'help'")
     end if
 end while

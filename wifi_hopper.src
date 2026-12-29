@@ -1,0 +1,166 @@
+// =====================================================================
+//  wifi_hopper.src  -  Grey Hack / GreyScript  -  Wi-Fi hopper
+//  Single-player, terminal UI.
+//
+//  Cycles through the networks you've already cracked (saved by
+//  wifi_cracker.src in the shared vault) and connects to each in turn
+//  at an interval you set. Reloads the vault each lap, so networks you
+//  crack while it's running join the rotation automatically.
+//
+//  Self-contained: no import_code / external lib needed. Just build & run.
+//  Stop it with Ctrl+C.
+//
+//  NOTE: written against the official GreyScript API reference. Untested
+//  in-game from here - test on your build; the in-game manual is ground truth.
+// =====================================================================
+
+// ---------- command-line arguments (handled BEFORE anything else) ----------
+//   (no arg)        prompt for interval + order, then hop
+//   <seconds>       hop interval; add "seq" for saved order (else random)
+//   -h / help       print help to the terminal and exit
+arg = ""
+if params.len > 0 then arg = params[0].lower
+if arg == "-h" or arg == "--help" or arg == "-help" or arg == "help" then
+    print("wifi_hopper - Grey Hack Wi-Fi hopper")
+    print("")
+    print("Cycles through the networks you've already cracked (saved in the shared")
+    print("vault by wifi_cracker) and connects to each in turn at an interval you")
+    print("set. It reloads the vault every lap, so networks you crack while it runs")
+    print("join the rotation automatically. Runs in the terminal; press Ctrl+C to")
+    print("stop. Connecting to Wi-Fi needs root.")
+    print("")
+    print("The vault is " + home_dir + "/wifi_vault.txt, shared with wifi_cracker")
+    print("and wifi_suite. If it's empty, crack something with wifi_cracker first.")
+    print("")
+    print("Usage:")
+    print("  wifi_hopper                Ask for the interval and order, then hop.")
+    print("  wifi_hopper <seconds>      Hop every <seconds>, random order")
+    print("                             (e.g. wifi_hopper 15).")
+    print("  wifi_hopper <seconds> seq  Hop in saved order instead of random")
+    print("                             (e.g. wifi_hopper 15 seq).")
+    print("  wifi_hopper -h             Show this help and exit.")
+    exit
+end if
+
+// ---------- crypto lib (not strictly needed to hop, kept for parity) ----------
+crypto = include_lib(current_path + "/crypto.so")
+if crypto == null then crypto = include_lib("/lib/crypto.so")
+
+// =====================================================================
+//  SHARED HELPER BLOCK  (identical in wifi_cracker.src and wifi_hopper.src)
+// =====================================================================
+VAULT_PATH  = home_dir + "/wifi_vault.txt"
+VAULT_DELIM = char(9)   // tab - safe against spaces in SSIDs
+
+getComputer = function()
+    return get_shell.host_computer
+end function
+
+// Find the Wi-Fi network device (e.g. "wlan0"). Falls back to "wlan0".
+getWifiDevice = function()
+    comp = getComputer()
+    devs = comp.network_devices
+    if devs == null then return "wlan0"
+    for line in devs.split(char(10))
+        parts = line.split(" ")
+        name = parts[0]
+        if name.indexOf("wlan") != null then return name
+    end for
+    return "wlan0"
+end function
+
+// ---------- vault ----------
+loadVault = function()
+    out = []
+    f = getComputer().File(VAULT_PATH)
+    if f == null then return out
+    content = f.get_content
+    if content == null then return out
+    for line in content.split(char(10))
+        if line == "" then continue
+        parts = line.split(VAULT_DELIM)
+        if parts.len < 3 then continue
+        out.push({"bssid": parts[0], "essid": parts[1], "password": parts[2]})
+    end for
+    return out
+end function
+
+connectSaved = function(dev, entry)
+    return getComputer().connect_wifi(dev, entry.bssid, entry.essid, entry.password)
+end function
+// =====================================================================
+//  END SHARED HELPER BLOCK
+// =====================================================================
+
+// ---------- main ----------
+clear_screen
+print("<color=#44ddff>========================================</color>")
+print("<color=#44ddff>            Wi-Fi Hopper                </color>")
+print("<color=#44ddff>========================================</color>")
+
+dev = getWifiDevice()
+print("Wi-Fi device: <color=#55ff55>" + dev + "</color>")
+print("Vault file:   " + VAULT_PATH)
+
+v = loadVault()
+if v.len == 0 then
+    exit("<color=#ffaa00>Vault is empty. Run wifi_cracker.src and crack some networks first.</color>")
+end if
+print("Cracked networks available: <color=#55ff55>" + v.len + "</color>")
+
+// interval can be passed on the command line, e.g.  wifi_hopper 15
+interval = 0
+if params.len > 0 then interval = params[0].to_int
+if interval <= 0 then
+    intervalIn = user_input("Hop interval in seconds [30]: ")
+    interval = intervalIn.to_int
+end if
+if interval <= 0 then interval = 30
+
+// Order: random (default) or sequential. Pass "seq" as the 2nd command-line
+// arg (e.g.  wifi_hopper 15 seq) or answer the prompt to go in turn instead.
+randomOrder = true
+if params.len > 1 and (params[1] == "seq" or params[1] == "s") then randomOrder = false
+if params.len <= 1 then
+    ans = user_input("Order - [r]andom or [s]equential? [r]: ")
+    if ans == "s" or ans == "seq" then randomOrder = false
+end if
+
+modeName = "random"
+if not randomOrder then modeName = "in turn"
+print("")
+print("<color=#44ddff>Hopping " + modeName + " every " + interval + "s. Press Ctrl+C to stop.</color>")
+print("")
+
+idx = 0
+lastBssid = ""
+while true
+    v = loadVault()                 // re-read so newly cracked nets join in
+    if v.len == 0 then
+        print("<color=#ffaa00>Vault is now empty - stopping.</color>")
+        break
+    end if
+
+    if randomOrder then
+        idx = floor(rnd * v.len)
+        // avoid hopping to the one we're already on (when there's a choice)
+        if v.len > 1 and v[idx].bssid == lastBssid then
+            idx = (idx + 1) % v.len
+        end if
+    else
+        if idx >= v.len then idx = 0
+    end if
+    e = v[idx]
+
+    res = connectSaved(dev, e)
+    stamp = "[" + current_date + "]"
+    if res == 1 then
+        print("<color=#55ff55>" + stamp + " connected -> " + e.essid + "  (" + e.bssid + ")</color>")
+        lastBssid = e.bssid
+    else
+        print("<color=#ff5555>" + stamp + " failed    -> " + e.essid + ": " + res + "</color>")
+    end if
+
+    if not randomOrder then idx = idx + 1
+    wait(interval)
+end while

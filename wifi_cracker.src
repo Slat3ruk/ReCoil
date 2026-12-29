@@ -1,0 +1,341 @@
+// =====================================================================
+//  wifi_cracker.src  -  Grey Hack / GreyScript  -  Wi-Fi cracker (POC)
+//  Single-player, terminal UI.
+//
+//  What it does:
+//    1) Scans for Wi-Fi networks in range
+//    2) Cracks one you pick (airmon -> aireplay -> aircrack)
+//    3) Saves the recovered password to a vault file
+//    4) Lets you recall saved networks and switch (connect) to one
+//
+//  Self-contained: no import_code / external lib needed. Just build & run.
+//  Vault is shared with wifi_hopper.src (same file + format).
+//
+//  NOTE: written against the official GreyScript API reference. Untested
+//  in-game from here - test on your build; the in-game manual is ground truth.
+// =====================================================================
+
+// ---------- command-line arguments (handled BEFORE anything else) ----------
+//   (no arg)   open the menu
+//   -h / help  print help to the terminal and exit (before loading crypto.so)
+arg = ""
+if params.len > 0 then arg = params[0].lower
+if arg == "-h" or arg == "--help" or arg == "-help" or arg == "help" then
+    print("wifi_cracker - Grey Hack Wi-Fi cracker")
+    print("")
+    print("Scans for Wi-Fi networks in range and cracks the ones you choose, saving")
+    print("each recovered password to a vault file so you can reconnect later. Runs")
+    print("in the terminal with a numbered menu:")
+    print("  1) Scan & crack a network  - pick one network from the scan and crack it.")
+    print("  2) Auto-crack ALL networks - cracks every network in range, strongest")
+    print("     signal first, skipping any already saved. Keeps going if one fails.")
+    print("  3) List saved networks     - show the vault (SSID, BSSID, password).")
+    print("  4) Connect to a saved one  - reconnect to a network you've cracked.")
+    print("  5) Exit.")
+    print("")
+    print("Cracking uses airmon -> aireplay -> aircrack and needs crypto.so next to")
+    print("this script (or in /lib). The vault is " + home_dir + "/wifi_vault.txt")
+    print("(tab-separated), shared with wifi_hopper and wifi_suite.")
+    print("")
+    print("Usage:")
+    print("  wifi_cracker      Open the menu.")
+    print("  wifi_cracker -h   Show this help and exit.")
+    exit
+end if
+
+// ---------- crypto lib ----------
+crypto = include_lib(current_path + "/crypto.so")       // crypto.so usually sits next to the script
+if crypto == null then crypto = include_lib("/lib/crypto.so")
+if crypto == null then
+    exit("<color=#ff5555>Could not load crypto.so. Put it next to this script (or in /lib).</color>")
+end if
+
+// =====================================================================
+//  SHARED HELPER BLOCK  (identical in wifi_cracker.src and wifi_hopper.src)
+// =====================================================================
+VAULT_PATH  = home_dir + "/wifi_vault.txt"
+VAULT_DELIM = char(9)   // tab - safe against spaces in SSIDs
+
+getComputer = function()
+    return get_shell.host_computer
+end function
+
+// Find the Wi-Fi network device (e.g. "wlan0"). Falls back to "wlan0".
+getWifiDevice = function()
+    comp = getComputer()
+    devs = comp.network_devices
+    if devs == null then return "wlan0"
+    for line in devs.split(char(10))
+        parts = line.split(" ")
+        name = parts[0]
+        if name.indexOf("wlan") != null then return name
+    end for
+    return "wlan0"
+end function
+
+// Scan -> list of maps {bssid, pwr, essid}
+scanNetworks = function(dev)
+    out = []
+    raw = getComputer().wifi_networks(dev)
+    if raw == null then return out
+    for n in raw
+        p = n.split(" ")
+        if p.len < 3 then continue
+        info = {}
+        info.bssid = p[0]
+        info.pwr = p[1][:-1].to_int        // strip trailing "%"
+        essid = p[2]                        // SSID may contain spaces
+        i = 3
+        while i < p.len
+            essid = essid + " " + p[i]
+            i = i + 1
+        end while
+        info.essid = essid
+        out.push(info)
+    end for
+    out.sort("pwr", 0)      // strongest signal first (fewer acks to crack)
+    return out
+end function
+
+// Is this BSSID already saved in the vault?
+inVault = function(bssid)
+    for e in loadVault()
+        if e.bssid == bssid then return true
+    end for
+    return false
+end function
+
+// Crack a network. Returns the password string, or null on failure.
+crackNetwork = function(dev, bssid, essid, pwr)
+    if pwr <= 0 then pwr = 1
+    monRes = crypto.airmon("start", dev)
+    if typeof(monRes) == "string" or monRes == 0 then
+        print("  <color=#ff5555>airmon error: " + monRes + "</color>")
+        return null
+    end if
+
+    acks = 300000 / pwr
+    attempt = 0
+    pass = null
+    while attempt < 3
+        attempt = attempt + 1
+        print("  capturing handshake (attempt " + attempt + ", ~" + floor(acks) + " acks)...")
+        replayRes = crypto.aireplay(bssid, essid, acks)
+        if typeof(replayRes) == "string" then          // string = error; null/number = ok to continue
+            print("  <color=#ff5555>aireplay error: " + replayRes + "</color>")
+            break
+        end if
+        pass = crypto.aircrack(current_path + "/file.cap")   // aireplay writes file.cap into current_path
+        if pass != null then break
+        print("  not enough data captured, trying for more...")
+        acks = acks * 2
+    end while
+
+    crypto.airmon("stop", dev)
+    capFile = getComputer().File(current_path + "/file.cap")   // tidy up
+    if capFile != null then capFile.delete
+    return pass
+end function
+
+// ---------- vault ----------
+loadVault = function()
+    out = []
+    f = getComputer().File(VAULT_PATH)
+    if f == null then return out
+    content = f.get_content
+    if content == null then return out
+    for line in content.split(char(10))
+        if line == "" then continue
+        parts = line.split(VAULT_DELIM)
+        if parts.len < 3 then continue
+        out.push({"bssid": parts[0], "essid": parts[1], "password": parts[2]})
+    end for
+    return out
+end function
+
+saveVault = function(entries)
+    comp = getComputer()
+    text = ""
+    for e in entries
+        text = text + e.bssid + VAULT_DELIM + e.essid + VAULT_DELIM + e.password + char(10)
+    end for
+    f = comp.File(VAULT_PATH)
+    if f == null then
+        comp.touch(home_dir, "wifi_vault.txt")
+        f = comp.File(VAULT_PATH)
+    end if
+    if f == null then
+        print("  <color=#ff5555>Could not create vault at " + VAULT_PATH + "</color>")
+        return false
+    end if
+    f.set_content(text)
+    return true
+end function
+
+// Add or update a vault entry (keyed on bssid).
+vaultPut = function(bssid, essid, password)
+    entries = loadVault()
+    found = false
+    for e in entries
+        if e.bssid == bssid then
+            e.essid = essid
+            e.password = password
+            found = true
+        end if
+    end for
+    if not found then entries.push({"bssid": bssid, "essid": essid, "password": password})
+    return saveVault(entries)
+end function
+
+connectSaved = function(dev, entry)
+    return getComputer().connect_wifi(dev, entry.bssid, entry.essid, entry.password)
+end function
+// =====================================================================
+//  END SHARED HELPER BLOCK
+// =====================================================================
+
+// ---------- UI actions ----------
+doScanAndCrack = function(dev)
+    print("")
+    print("Scanning on " + dev + " ...")
+    nets = scanNetworks(dev)
+    if nets.len == 0 then
+        print("<color=#ffaa00>No networks found.</color>")
+        return
+    end if
+    i = 0
+    for n in nets
+        print("  [" + i + "] " + n.essid + "  <color=#888888>(" + n.bssid + ", pwr " + n.pwr + ")</color>")
+        i = i + 1
+    end for
+    sel = user_input("Pick a network # to crack (blank to cancel): ")
+    if sel == "" then return
+    sel = sel.to_int
+    if sel < 0 or sel >= nets.len then
+        print("<color=#ffaa00>Invalid selection.</color>")
+        return
+    end if
+    t = nets[sel]
+    print("")
+    print("Cracking <color=#44ddff>" + t.essid + "</color> ...")
+    pass = crackNetwork(dev, t.bssid, t.essid, t.pwr)
+    if pass == null then
+        print("<color=#ff5555>Failed to crack " + t.essid + ".</color>")
+        return
+    end if
+    print("<color=#55ff55>Password recovered: " + pass + "</color>")
+    if vaultPut(t.bssid, t.essid, pass) then print("Saved to vault.")
+end function
+
+// Crack every network in range, strongest signal first, skipping ones
+// already in the vault. Keeps going if any single network fails.
+doAutoCrackAll = function(dev)
+    print("")
+    print("Scanning on " + dev + " ...")
+    nets = scanNetworks(dev)            // already sorted strongest-first
+    if nets.len == 0 then
+        print("<color=#ffaa00>No networks found.</color>")
+        return
+    end if
+    print("Found " + nets.len + " network(s). Cracking strongest first...")
+    cracked = 0
+    skipped = 0
+    failed = 0
+    for t in nets
+        print("")
+        if inVault(t.bssid) then
+            print("<color=#888888>skip  -> " + t.essid + " (already in vault)</color>")
+            skipped = skipped + 1
+            continue
+        end if
+        print("crack -> <color=#44ddff>" + t.essid + "</color>  (pwr " + t.pwr + ")")
+        pass = crackNetwork(dev, t.bssid, t.essid, t.pwr)
+        if pass == null then
+            print("  <color=#ff5555>failed.</color>")
+            failed = failed + 1
+        else
+            print("  <color=#55ff55>password: " + pass + "</color>")
+            vaultPut(t.bssid, t.essid, pass)
+            cracked = cracked + 1
+        end if
+    end for
+    print("")
+    print("<color=#44ddff>Done. " + cracked + " cracked, " + skipped + " skipped, " + failed + " failed.</color>")
+end function
+
+listSaved = function()
+    v = loadVault()
+    if v.len == 0 then
+        print("<color=#ffaa00>Vault is empty - crack something first.</color>")
+        return
+    end if
+    print("")
+    print("<color=#44ddff>Saved networks:</color>")
+    i = 0
+    for e in v
+        print("  [" + i + "] " + e.essid + "  <color=#888888>(" + e.bssid + ")</color>  pass: <color=#55ff55>" + e.password + "</color>")
+        i = i + 1
+    end for
+end function
+
+connectToSaved = function(dev)
+    v = loadVault()
+    if v.len == 0 then
+        print("<color=#ffaa00>Vault is empty - crack something first.</color>")
+        return
+    end if
+    i = 0
+    for e in v
+        print("  [" + i + "] " + e.essid + "  <color=#888888>(" + e.bssid + ")</color>")
+        i = i + 1
+    end for
+    sel = user_input("Connect to # (blank to cancel): ")
+    if sel == "" then return
+    sel = sel.to_int
+    if sel < 0 or sel >= v.len then
+        print("<color=#ffaa00>Invalid selection.</color>")
+        return
+    end if
+    e = v[sel]
+    print("Connecting to " + e.essid + " ...")
+    res = connectSaved(dev, e)
+    if res == 1 then
+        print("<color=#55ff55>Connected to " + e.essid + ".</color>")
+    else
+        print("<color=#ff5555>Connect failed: " + res + "</color>")
+    end if
+end function
+
+// ---------- main menu ----------
+clear_screen
+print("<color=#44ddff>========================================</color>")
+print("<color=#44ddff>        Wi-Fi Cracker  (POC)            </color>")
+print("<color=#44ddff>========================================</color>")
+
+dev = getWifiDevice()
+print("Wi-Fi device: <color=#55ff55>" + dev + "</color>")
+print("Vault file:   " + VAULT_PATH)
+
+while true
+    print("")
+    print("  1) Scan & crack a network")
+    print("  2) Auto-crack ALL networks (strongest first, skips saved)")
+    print("  3) List saved networks")
+    print("  4) Connect to a saved network")
+    print("  5) Exit")
+    choice = user_input("> ")
+    if choice == "1" then
+        doScanAndCrack(dev)
+    else if choice == "2" then
+        doAutoCrackAll(dev)
+    else if choice == "3" then
+        listSaved()
+    else if choice == "4" then
+        connectToSaved(dev)
+    else if choice == "5" then
+        print("Bye.")
+        break
+    else
+        print("<color=#ffaa00>Pick 1-5.</color>")
+    end if
+end while

@@ -1,0 +1,624 @@
+// =====================================================================
+//  wifi_suite.src  -  Grey Hack / GreyScript  -  windowed Wi-Fi suite
+//  Single-player. Combines the cracker + hopper in ONE window.
+//
+//  Window:
+//    * a list of networks in range (Scan refreshes); tags: [saved] for
+//      ones already cracked, and "> ... [connected]" for the one you're
+//      currently connected to
+//    * buttons: Scan, Crack (selected), Crack All, Connect (selected)
+//    * a hop timer: interval box + Random checkbox + Start/Stop, plus a
+//      "Hop now" emergency button; cycles your cracked (vault) networks
+//      while the window stays usable between hops
+//    * a status line, a hop line with a live countdown to the next hop,
+//      a progress bar, and a live log (so you don't need the terminal)
+//
+//  Uses the SAME crack / vault / connect code proven in wifi_cracker.src
+//  and wifi_hopper.src, and the SAME vault file, so the three cooperate.
+//  Those two files are left untouched; this is a separate script.
+//
+//  Window API: against the official greybel-rs reference (Grey Hack
+//  0.9.7442+). Signatures confirmed. v1 ran in-game; the v2 widgets
+//  below (log/progress/countdown/connected-marker/emergency hop) are
+//  UNTESTED - test and report. The in-game Manual is ground truth.
+//
+//  KNOWN LIMIT (by design): a crack call blocks, so while a crack runs
+//  the window can't react - the log/progress only move between networks
+//  and "Hop now" won't respond until the crack finishes. Everything is
+//  responsive the rest of the time.
+//
+//  Reserved names window/container/widget are NOT used. Only ONE window
+//  per program, so don't run another windowed script alongside it.
+// =====================================================================
+
+// ---------- command-line arguments (handled BEFORE the window opens) ----------
+//   (no arg)   open the window
+//   -h / help  print help to the terminal and exit (no window, no crypto load)
+arg = ""
+if params.len > 0 then arg = params[0].lower
+if arg == "-h" or arg == "--help" or arg == "-help" or arg == "help" then
+    print("wifi_suite - Grey Hack Wi-Fi suite (windowed)")
+    print("")
+    print("Combines the cracker and hopper in one window, using the same vault as")
+    print("wifi_cracker and wifi_hopper.")
+    print("  - Scan lists the networks in range, tagging [saved] ones and the")
+    print("    [connected] one. A scan also PRUNES the vault, removing saved")
+    print("    networks no longer in range (only on a non-empty scan, so a failed")
+    print("    scan never wipes the vault).")
+    print("  - Crack / Crack All crack the selected network, or every one in range")
+    print("    (strongest first, skipping saved). A crack blocks the window until")
+    print("    it finishes.")
+    print("  - Connect joins the selected saved network.")
+    print("  - The hop timer (interval + Random + Start/Stop, plus 'Hop now')")
+    print("    cycles your saved networks while the window stays usable between hops.")
+    print("  - Purge vault wipes all saved networks (two-click confirm).")
+    print("A live log, progress bar and countdown show what's happening. Cracking")
+    print("needs crypto.so next to this script (or in /lib); connecting and hopping")
+    print("need root. The vault is " + home_dir + "/wifi_vault.txt.")
+    print("")
+    print("Usage:")
+    print("  wifi_suite      Open the window.")
+    print("  wifi_suite -h   Show this help and exit (does not open the window).")
+    exit
+end if
+
+// ---------- crypto lib ----------
+crypto = include_lib(current_path + "/crypto.so")   // crypto.so usually sits next to the script
+if crypto == null then crypto = include_lib("/lib/crypto.so")
+if crypto == null then
+    exit("Could not load crypto.so. Put it next to this script (or in /lib).")
+end if
+
+// =====================================================================
+//  SHARED HELPER BLOCK  (same logic as wifi_cracker.src / wifi_hopper.src)
+// =====================================================================
+VAULT_PATH  = home_dir + "/wifi_vault.txt"
+VAULT_DELIM = char(9)   // tab - safe against spaces in SSIDs
+
+getComputer = function()
+    return get_shell.host_computer
+end function
+
+// Find the Wi-Fi network device (e.g. "wlan0"). Falls back to "wlan0".
+getWifiDevice = function()
+    comp = getComputer()
+    devs = comp.network_devices
+    if devs == null then return "wlan0"
+    for line in devs.split(char(10))
+        parts = line.split(" ")
+        name = parts[0]
+        if name.indexOf("wlan") != null then return name
+    end for
+    return "wlan0"
+end function
+
+// Scan -> list of maps {bssid, pwr, essid}, strongest signal first.
+scanNetworks = function(dev)
+    out = []
+    raw = getComputer().wifi_networks(dev)
+    if raw == null then return out
+    for n in raw
+        p = n.split(" ")
+        if p.len < 3 then continue
+        info = {}
+        info.bssid = p[0]
+        info.pwr = p[1][:-1].to_int        // strip trailing "%"
+        essid = p[2]                        // SSID may contain spaces
+        i = 3
+        while i < p.len
+            essid = essid + " " + p[i]
+            i = i + 1
+        end while
+        info.essid = essid
+        out.push(info)
+    end for
+    out.sort("pwr", 0)      // descending -> strongest first
+    return out
+end function
+
+// ---------- vault ----------
+loadVault = function()
+    out = []
+    f = getComputer().File(VAULT_PATH)
+    if f == null then return out
+    content = f.get_content
+    if content == null then return out
+    for line in content.split(char(10))
+        if line == "" then continue
+        parts = line.split(VAULT_DELIM)
+        if parts.len < 3 then continue
+        out.push({"bssid": parts[0], "essid": parts[1], "password": parts[2]})
+    end for
+    return out
+end function
+
+saveVault = function(entries)
+    comp = getComputer()
+    text = ""
+    for e in entries
+        text = text + e.bssid + VAULT_DELIM + e.essid + VAULT_DELIM + e.password + char(10)
+    end for
+    f = comp.File(VAULT_PATH)
+    if f == null then
+        comp.touch(home_dir, "wifi_vault.txt")
+        f = comp.File(VAULT_PATH)
+    end if
+    if f == null then return false
+    f.set_content(text)
+    return true
+end function
+
+inVault = function(bssid)
+    for e in loadVault()
+        if e.bssid == bssid then return true
+    end for
+    return false
+end function
+
+vaultGet = function(bssid)
+    for e in loadVault()
+        if e.bssid == bssid then return e
+    end for
+    return null
+end function
+
+// Add or update a vault entry (keyed on bssid).
+vaultPut = function(bssid, essid, password)
+    entries = loadVault()
+    found = false
+    for e in entries
+        if e.bssid == bssid then
+            e.essid = essid
+            e.password = password
+            found = true
+        end if
+    end for
+    if not found then entries.push({"bssid": bssid, "essid": essid, "password": password})
+    return saveVault(entries)
+end function
+
+connectSaved = function(dev, entry)
+    return getComputer().connect_wifi(dev, entry.bssid, entry.essid, entry.password)
+end function
+
+// Crack a network. Returns the password string, or null on failure.
+// Prints detailed progress to the terminal (the window log can only
+// update between cracks, since this call blocks).
+crackNetwork = function(dev, bssid, essid, pwr)
+    if pwr <= 0 then pwr = 1
+    monRes = crypto.airmon("start", dev)
+    if typeof(monRes) == "string" or monRes == 0 then
+        print("  airmon error: " + monRes)
+        return null
+    end if
+
+    acks = 300000 / pwr
+    attempt = 0
+    pass = null
+    while attempt < 3
+        attempt = attempt + 1
+        print("  capturing handshake (attempt " + attempt + ", ~" + floor(acks) + " acks)...")
+        replayRes = crypto.aireplay(bssid, essid, acks)
+        if typeof(replayRes) == "string" then          // string = error; null/number = ok
+            print("  aireplay error: " + replayRes)
+            break
+        end if
+        pass = crypto.aircrack(current_path + "/file.cap")   // aireplay writes file.cap into current_path
+        if pass != null then break
+        print("  not enough data captured, trying for more...")
+        acks = acks * 2
+    end while
+
+    crypto.airmon("stop", dev)
+    capFile = getComputer().File(current_path + "/file.cap")   // tidy up
+    if capFile != null then capFile.delete
+    return pass
+end function
+// =====================================================================
+//  END SHARED HELPER BLOCK
+// =====================================================================
+
+// ---------- window state ----------
+dev            = getWifiDevice()
+scanned        = []        // parallel to the list widget: [{bssid,pwr,essid}]
+connectedBssid = ""        // bssid we're currently connected to (Connect or hop)
+currentHopEssid = ""       // essid of the last hop target (for the countdown line)
+logText        = ""        // text shown in the log textarea (newest on top)
+
+TICK         = 0.2         // seconds per poll loop iteration
+hopActive    = false
+hopInterval  = 30
+hopRandom    = true
+hopElapsed   = 0.0
+hopIdx       = 0
+lastHopBssid = ""
+lastShownSec = -1          // throttles the countdown label to whole seconds
+purgeArmed   = false       // purge button needs a 2nd click to confirm
+running      = true
+
+// ---------- build the window ----------
+win = create_window("Wi-Fi Suite", 620, 760)
+win.add_label("title", "Wi-Fi Suite  -  device " + dev)
+netList = win.add_list("nets", [], -1, 9)
+
+actions = win.add_row("actions")
+actions.add_button("scan", "Scan")
+actions.add_button("crack", "Crack")
+actions.add_button("crackall", "Crack All")
+actions.add_button("connect", "Connect")
+
+hopRow = win.add_row("hoprow")
+hopRow.add_label("hoplbl", "Hop every")
+hopRow.add_input("interval", "30")
+hopRow.add_label("hopsec", "sec")
+hopRow.add_checkbox("rand", "Random", 1)
+hopBtn = hopRow.add_button("hop", "Start")
+hopNowBtn = hopRow.add_button("hopnow", "Hop now")
+
+status  = win.add_label("status", "Ready. Click Scan to list networks in range.")
+hopInfo = win.add_label("hopinfo", "Not hopping.")
+prog    = win.add_progress("prog")
+logBox  = win.add_textarea("log", "", 7)
+
+purgeRow = win.add_row("purgerow")
+purgeRow.add_label("purgelbl", "Vault:")
+purgeBtn = purgeRow.add_button("purge", "Purge vault")
+
+win.show
+hopNowBtn.set_color("#cc3333")   // emergency button in red
+
+setStatus = function(msg)
+    status.set_text(msg)
+end function
+
+// Add a line to the log (newest on top so the latest is always visible).
+appendLog = function(line)
+    globals.logText = line + char(10) + logText
+    if logText.len > 1800 then globals.logText = logText[:1800]   // stay under the 2000-char textarea cap
+    logBox.set_value(logText)
+end function
+
+// Rebuild the list from `scanned`, tagging saved + connected networks.
+// Preserves the player's current selection across the rebuild.
+refreshList = function()
+    sel = netList.get_value
+    items = []
+    for n in scanned
+        prefix = ""
+        tags = ""
+        if inVault(n.bssid) then tags = tags + " [saved]"
+        if n.bssid == connectedBssid then
+            prefix = "> "
+            tags = tags + " [connected]"
+        end if
+        items.push(prefix + n.essid + "  (pwr " + n.pwr + ")" + tags)
+    end for
+    netList.set_items(items)   // resets selection to none
+    if sel != null and typeof(sel) == "number" and sel >= 0 and sel < items.len then netList.set_value(sel)
+end function
+
+// Remove saved networks that aren't in the given in-range set from the
+// vault. `seen` is a map bssid->true. Returns how many were removed.
+pruneVault = function(seen)
+    kept = []
+    removed = 0
+    for e in loadVault()
+        if seen.hasIndex(e.bssid) then
+            kept.push(e)
+        else
+            removed = removed + 1
+        end if
+    end for
+    if removed > 0 then saveVault(kept)
+    return removed
+end function
+
+doScan = function()
+    setStatus("Scanning on " + dev + " ...")
+    prog.set_value(0)
+    globals.scanned = scanNetworks(dev)   // globals. so the module-level list is updated, not a local
+    // Prune out-of-range saved networks - but ONLY on a non-empty scan, so
+    // a failed/empty scan (wifi off, nothing in range) never wipes the vault.
+    if scanned.len > 0 then
+        seen = {}
+        for n in scanned
+            seen[n.bssid] = true
+        end for
+        removed = pruneVault(seen)
+        if removed > 0 then appendLog("Pruned " + removed + " out-of-range saved network(s).")
+    end if
+    refreshList()
+    if scanned.len == 0 then
+        setStatus("No networks found - nothing scanned, vault left untouched.")
+    else
+        setStatus("Found " + scanned.len + " network(s), strongest first. Select one, then Crack or Connect.")
+    end if
+end function
+
+// Crack the network at index `idx` in `scanned`. Returns password or null.
+crackOne = function(idx)
+    t = scanned[idx]
+    appendLog("Cracking " + t.essid + " (pwr " + t.pwr + ")...")
+    setStatus("Cracking " + t.essid + " ... window pauses until it finishes.")
+    prog.set_value(0)
+    print("")
+    print("Cracking " + t.essid + " (" + t.bssid + ", pwr " + t.pwr + ")...")
+    pass = crackNetwork(dev, t.bssid, t.essid, t.pwr)
+    if pass == null then
+        appendLog("  -> failed.")
+        setStatus("Failed to crack " + t.essid + ".")
+        prog.set_value(0)
+        return null
+    end if
+    vaultPut(t.bssid, t.essid, pass)
+    appendLog("  -> password: " + pass + "  (saved)")
+    setStatus("Cracked " + t.essid + " -> " + pass + "  (saved).")
+    prog.set_value(1)
+    refreshList()
+    return pass
+end function
+
+doCrackSelected = function(idx)
+    if idx == null or idx < 0 or idx >= scanned.len then
+        setStatus("Select a network in the list first.")
+        return
+    end if
+    if inVault(scanned[idx].bssid) then
+        setStatus(scanned[idx].essid + " is already in the vault - Connect to use it.")
+        return
+    end if
+    crackOne(idx)
+end function
+
+// Crack every scanned network, strongest first, skipping saved ones.
+// Polls + advances the progress bar between networks so a window Close
+// still aborts it. (Mid-crack it can't react - see KNOWN LIMIT.)
+doCrackAll = function()
+    if scanned.len == 0 then
+        setStatus("Scan first - no networks listed.")
+        return
+    end if
+    cracked = 0
+    skipped = 0
+    failed = 0
+    total = scanned.len
+    i = 0
+    appendLog("Crack All: " + total + " network(s)...")
+    for t in scanned
+        i = i + 1
+        prog.set_value(i / total)
+        ev = win.poll_event
+        if ev != null and ev.type == "close" then
+            globals.running = false
+            return
+        end if
+        if inVault(t.bssid) then
+            skipped = skipped + 1
+            continue
+        end if
+        setStatus("Crack All " + i + "/" + total + ": cracking " + t.essid + " ...")
+        appendLog("[" + i + "/" + total + "] cracking " + t.essid + " ...")
+        pass = crackNetwork(dev, t.bssid, t.essid, t.pwr)
+        if pass == null then
+            failed = failed + 1
+            appendLog("    -> failed")
+        else
+            vaultPut(t.bssid, t.essid, pass)
+            cracked = cracked + 1
+            appendLog("    -> " + pass)
+        end if
+    end for
+    prog.set_value(1)
+    refreshList()
+    setStatus("Crack All done: " + cracked + " cracked, " + skipped + " skipped, " + failed + " failed.")
+end function
+
+doConnectSelected = function(idx)
+    if idx == null or idx < 0 or idx >= scanned.len then
+        setStatus("Select a network in the list first.")
+        return
+    end if
+    t = scanned[idx]
+    entry = vaultGet(t.bssid)
+    if entry == null then
+        setStatus(t.essid + " isn't cracked yet - Crack it first.")
+        return
+    end if
+    setStatus("Connecting to " + t.essid + " ...")
+    res = connectSaved(dev, entry)
+    if res == 1 then
+        globals.connectedBssid = t.bssid
+        setStatus("Connected to " + t.essid + ".")
+        appendLog("Connected -> " + t.essid)
+        refreshList()
+    else
+        setStatus("Connect to " + t.essid + " failed: " + res)
+        appendLog("Connect -> " + t.essid + " FAILED: " + res)
+    end if
+end function
+
+// One hop: connect to the next cracked (vault) network "in line" -
+// a random one (never the current) when Random is on, else the next in
+// turn. Used by both the timer and the "Hop now" button. Returns true
+// on a successful connect.
+doHop = function()
+    v = loadVault()                 // re-read so freshly cracked nets join the rotation
+    if v.len == 0 then
+        setStatus("Hopping: vault is empty - crack something first.")
+        return false
+    end if
+    idx = hopIdx
+    if hopRandom then
+        idx = floor(rnd * v.len)
+        if v.len > 1 and v[idx].bssid == lastHopBssid then idx = (idx + 1) % v.len
+    else
+        if idx >= v.len then idx = 0
+    end if
+    e = v[idx]
+    res = connectSaved(dev, e)
+    if res == 1 then
+        globals.connectedBssid = e.bssid
+        globals.lastHopBssid = e.bssid
+        globals.currentHopEssid = e.essid
+        appendLog("Hop -> " + e.essid)
+        refreshList()
+    else
+        appendLog("Hop -> " + e.essid + " FAILED: " + res)
+    end if
+    if hopRandom then
+        globals.hopIdx = idx
+    else
+        globals.hopIdx = idx + 1
+    end if
+    return (res == 1)
+end function
+
+// Toggle the hop timer on/off. `vals` is the click event's values map.
+toggleHop = function(vals)
+    if hopActive then
+        globals.hopActive = false
+        hopBtn.set_text("Start")
+        setStatus("Hopping stopped.")
+        hopInfo.set_text("Not hopping.")
+        globals.lastShownSec = -1
+        return
+    end if
+    n = vals.interval.to_int
+    if n <= 0 then n = 30
+    globals.hopInterval = n
+    globals.hopRandom = (vals.rand == 1)
+    if loadVault().len == 0 then
+        setStatus("Can't hop: vault is empty. Crack a network first.")
+        return
+    end if
+    globals.hopActive = true
+    globals.hopElapsed = n     // hop immediately on the first tick
+    globals.hopIdx = 0
+    globals.lastShownSec = -1
+    hopBtn.set_text("Stop")
+    orderName = "random"
+    if not hopRandom then orderName = "in turn"
+    setStatus("Hopping " + orderName + " every " + n + "s.")
+end function
+
+// Emergency hop: jump to the next network in line right now, whether or
+// not the timer is running. Restarts the countdown when it is.
+emergencyHop = function(vals)
+    if loadVault().len == 0 then
+        setStatus("Can't hop now: vault is empty. Crack a network first.")
+        return
+    end if
+    globals.hopRandom = (vals.rand == 1)   // respect the current Random setting
+    appendLog("Emergency hop...")
+    ok = doHop
+    if hopActive then
+        n = vals.interval.to_int
+        if n <= 0 then n = 30
+        globals.hopInterval = n
+        globals.hopElapsed = 0.0           // restart the countdown
+        globals.lastShownSec = -1
+        if ok then setStatus("Emergency hop -> " + currentHopEssid + ". Countdown restarted.")
+    else
+        if ok then setStatus("Hopped to " + currentHopEssid + " (auto-hop is off).")
+    end if
+end function
+
+// Stop the hop timer and report why (used by Stop, by purge, and when
+// the vault runs empty while hopping).
+stopHopping = function(msg)
+    globals.hopActive = false
+    hopBtn.set_text("Start")
+    hopInfo.set_text("Not hopping.")
+    globals.lastShownSec = -1
+    setStatus(msg)
+end function
+
+// Cancel a pending purge (a 2nd click elsewhere backs out of it).
+disarmPurge = function()
+    if purgeArmed then
+        globals.purgeArmed = false
+        purgeBtn.set_text("Purge vault")
+        appendLog("Purge cancelled.")
+    end if
+end function
+
+// Purge the whole vault - needs TWO clicks: the 1st arms it, the 2nd wipes.
+doPurge = function()
+    if not purgeArmed then
+        n = loadVault().len
+        if n == 0 then
+            setStatus("Vault is already empty - nothing to purge.")
+            return
+        end if
+        globals.purgeArmed = true
+        purgeBtn.set_text("Confirm purge?")
+        setStatus("Purge: click again to wipe ALL " + n + " saved network(s). Any other button cancels.")
+        return
+    end if
+    saveVault([])                       // write an empty vault
+    globals.purgeArmed = false
+    // Keep connectedBssid: purging deletes saved passwords, it does NOT
+    // disconnect, so the network you're on stays marked [connected]
+    // (it just loses its [saved] tag).
+    purgeBtn.set_text("Purge vault")
+    appendLog("Vault purged - all saved networks deleted.")
+    refreshList()
+    if hopActive then
+        stopHopping("Vault purged. Hopping stopped - nothing left to hop to.")
+    else
+        setStatus("Vault purged. All saved networks deleted.")
+    end if
+end function
+
+// ---------- event / hop loop ----------
+while running
+    ev = win.poll_event
+    if ev != null then
+        // Any click other than the purge button cancels a pending purge.
+        if ev.type == "click" and ev.id != "purge" then disarmPurge
+        if ev.type == "close" then
+            running = false
+        else if ev.id == "scan" then
+            doScan
+        else if ev.id == "crack" then
+            doCrackSelected(ev.values.nets)
+        else if ev.id == "crackall" then
+            doCrackAll
+        else if ev.id == "connect" then
+            doConnectSelected(ev.values.nets)
+        else if ev.id == "hop" then
+            toggleHop(ev.values)
+        else if ev.id == "hopnow" then
+            emergencyHop(ev.values)
+        else if ev.id == "purge" then
+            doPurge
+        end if
+    end if
+
+    if hopActive and running then
+        hopElapsed = hopElapsed + TICK
+        remaining = hopInterval - floor(hopElapsed)
+        if remaining < 0 then remaining = 0
+        if remaining != lastShownSec then
+            lastShownSec = remaining
+            if currentHopEssid == "" then
+                hopInfo.set_text("Hopping - connecting...")
+            else
+                hopInfo.set_text("Hopping on " + currentHopEssid + " - next hop in " + remaining + "s")
+            end if
+        end if
+        if hopElapsed >= hopInterval then
+            hopElapsed = 0.0
+            if loadVault().len == 0 then
+                stopHopping("Hopping stopped - vault is empty.")
+            else
+                doHop
+                lastShownSec = -1      // force the countdown line to refresh next tick
+            end if
+        end if
+    end if
+
+    wait(TICK)
+end while
+
+win.close

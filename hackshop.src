@@ -1,0 +1,763 @@
+// =====================================================================
+//  hackshop.src  -  Grey Hack / GreyScript  -  hack shop finder + installer
+//
+//  TERMINAL (unchanged): scans random PUBLIC IPs for a router with the
+//  hack shop service on port 1542 open, prints the IP and opens the
+//  in-game browser there.
+//      hackshop              Scan (default up to 100000 addresses).
+//      hackshop <maxTries>   Stop after <maxTries> addresses.
+//
+//  WINDOW: "hackshop init" opens a window that finds a FRESH hack shop by
+//  itself (a different one each time, for MP security), adds it as an apt
+//  repository, updates, then lists the repo's packages as tick boxes
+//  (name + short description). metaxploit.so, crypto.so and librshell.so
+//  are ticked by default when the shop stocks them.
+//      hackshop init         Open the window and auto-find a fresh shop.
+//      hackshop init <ip>    Open the window and use <ip> (skips the scan).
+//
+//  Install destination: packages install with NO forced path, so the game
+//  routes each one - libraries (.so) go to /lib, programs go to /bin. The
+//  window shows the destination and, after installing, refreshes the row to
+//  show where it landed and unticks it. "already installed" is checked in
+//  /lib, /bin and /usr/bin. Installing needs root.
+//
+//  REPO HYGIENE (MP security - apt update contacts EVERY shop in
+//  /etc/apt/sources.txt): that file is JSON, e.g.
+//      { "official_server": true, "sourceList": { "1.2.3.4": 1542, ... } }
+//  The shops are the keys of "sourceList". This tool clears EVERY sourceList
+//  entry (keeping official_server and the file's structure, leaving
+//  "sourceList": {}) at startup and on close, and again before it adds a
+//  fresh shop - so no old or leftover shop is ever contacted. It uses the
+//  apt library's del_repo first and verifies by re-reading the file,
+//  emptying sourceList directly if anything is left. If sources.txt is
+//  missing or empty it recreates it (official_server true, empty sourceList)
+//  and logs that; if it exists but isn't in that format it is left untouched
+//  and the log says so.
+//
+//  apt API (aptclient.so, confirmed live in Burt's game 2026-12-28):
+//    aptc = include_lib("/lib/aptclient.so")
+//    aptc.add_repo(ip, port=1542) -> "" ok / err / null   aptc.update -> "" ok / err
+//    aptc.del_repo(ip) -> "" ok / err   (removes the ip from sourceList)
+//    aptc.show(ip) -> listing: per package "<b>name</b>" then a description
+//        line (may hold <color=..> tags), then a blank line.
+//    aptc.install(name) -> 1 ok / err / null  (name exactly as shown; no path
+//        => game routes .so to /lib, programs to /bin)
+// =====================================================================
+
+HACKSHOP_PORT = 1542
+PROGRESS_EVERY = 25
+DEFAULT_PKGS = ["metaxploit.so", "crypto.so", "librshell.so"]
+INSTALL_DIRS = ["/lib", "/bin", "/usr/bin"]
+MAX_PKG_BOXES = 24
+DESC_MAX = 46
+SOURCES_PATH = "/etc/apt/sources.txt"
+QUOTE = char(34)
+DEFAULT_SOURCES = "{" + char(10) + "  " + QUOTE + "official_server" + QUOTE + ": true," + char(10) + "  " + QUOTE + "sourceList" + QUOTE + ": {}" + char(10) + "}"
+
+// ---------- pure helpers ---------------------------------------------
+randPublicIp = function()
+    while true
+        ip = floor(rnd * 223 + 1) + "." + floor(rnd * 256) + "." + floor(rnd * 256) + "." + floor(rnd * 256)
+        if is_valid_ip(ip) == 1 and is_lan_ip(ip) == 0 then return ip
+    end while
+end function
+
+findHackshopPort = function(router)
+    ports = used_ports(router)
+    if ports == null or typeof(ports) == "string" then return null
+    for p in ports
+        if port_number(p) == HACKSHOP_PORT and not p.is_closed then return p
+    end for
+    return null
+end function
+
+stripTags = function(s)
+    if s == null then return ""
+    out = ""
+    inTag = false
+    i = 0
+    while i < s.len
+        c = s[i]
+        if c == "<" then
+            inTag = true
+        else if c == ">" then
+            inTag = false
+        else if not inTag then
+            out = out + c
+        end if
+        i = i + 1
+    end while
+    return out
+end function
+
+collapseWs = function(s)
+    if s == null then return ""
+    s = s.replace(char(10), " ")
+    s = s.replace(char(13), " ")
+    s = s.replace(char(9), " ")
+    while s.indexOf("  ") != null
+        s = s.replace("  ", " ")
+    end while
+    return s.trim
+end function
+
+// Scan any text for distinct valid IPv4 tokens (format-agnostic: works on the
+// JSON sourceList regardless of quotes/braces; ports like 1542 aren't valid
+// IPs so they're skipped).
+scanIps = function(content)
+    out = []
+    if content == null then return out
+    tok = ""
+    i = 0
+    n = content.len
+    while i <= n
+        c = ""
+        if i < n then c = content[i]
+        if (c >= "0" and c <= "9") or c == "." then
+            tok = tok + c
+        else
+            if tok != "" then
+                if is_valid_ip(tok) == 1 and out.indexOf(tok) == null then out.push(tok)
+                tok = ""
+            end if
+        end if
+        i = i + 1
+    end while
+    return out
+end function
+
+// IPs inside the "sourceList" object only.
+extractSourceListIps = function(content)
+    if content == null then return []
+    si = content.indexOf("sourceList")
+    if si == null then return []
+    b1 = content.indexOf("{", si)
+    if b1 == null then return []
+    b2 = content.indexOf("}", b1)
+    if b2 == null then b2 = content.len
+    return scanIps(content[b1 : b2])
+end function
+
+// Return content with "sourceList" emptied to {} (sourceList is flat, so the
+// first } after its { closes it). official_server and the rest are kept.
+emptySourceList = function(content)
+    si = content.indexOf("sourceList")
+    if si == null then return content
+    b1 = content.indexOf("{", si)
+    if b1 == null then return content
+    b2 = content.indexOf("}", b1)
+    if b2 == null then return content
+    return content[: b1 + 1] + content[b2 :]
+end function
+
+// Parse a show(ip) listing into a list of {name, desc}.
+parsePackages = function(raw)
+    out = []
+    if raw == null or typeof(raw) != "string" then return out
+    rest = raw
+    while true
+        i = rest.indexOf("<b>")
+        if i == null then break
+        j = rest.indexOf("</b>", i)
+        if j == null then break
+        name = stripTags(rest[i + 3 : j]).trim
+        after = rest[j + 4 :]
+        nextB = after.indexOf("<b>")
+        descRaw = after
+        if nextB != null then descRaw = after[: nextB]
+        desc = collapseWs(stripTags(descRaw))
+        if name != "" then
+            e = {}
+            e.name = name
+            e.desc = desc
+            out.push(e)
+        end if
+        if nextB == null then break
+        rest = after[nextB :]
+    end while
+    if out.len == 0 then
+        for line in stripTags(raw).split(char(10))
+            t = line.trim
+            if t == "" then continue
+            tok = t.split(" ")[0]
+            d = tok.indexOf(".")
+            if d != null and d > 0 and d < tok.len - 1 then
+                e = {}
+                e.name = tok
+                e.desc = ""
+                out.push(e)
+            end if
+        end for
+    end if
+    return out
+end function
+
+predictDest = function(name)
+    if name.len > 3 and name[-3:] == ".so" then return "/lib"
+    return "/bin"
+end function
+
+findInstalledLoc = function(comp, name)
+    for d in INSTALL_DIRS
+        if comp.File(d + "/" + name) != null then return d
+    end for
+    return null
+end function
+
+buildPkgData = function(listing)
+    data = parsePackages(listing)
+    for p in data
+        p.isDefault = DEFAULT_PKGS.indexOf(p.name) != null
+        p.inList = true
+    end for
+    for d in DEFAULT_PKGS
+        found = false
+        for p in data
+            if p.name == d then
+                found = true
+                break
+            end if
+        end for
+        if not found then
+            e = {}
+            e.name = d
+            e.desc = ""
+            e.isDefault = true
+            e.inList = false
+            data.push(e)
+        end if
+    end for
+    if data.len > MAX_PKG_BOXES then data = data[: MAX_PKG_BOXES]
+    return data
+end function
+
+buildRows = function(colPkgs, comp, pkgData, oldWidgets, gen)
+    for w in oldWidgets
+        w.remove
+    end for
+    ids = []
+    names = []
+    widgets = []
+    idx = 0
+    for p in pkgData
+        loc = findInstalledLoc(comp, p.name)
+        present = loc != null
+        d = p.desc
+        if d.len > DESC_MAX then d = d[: DESC_MAX - 3] + "..."
+        tick = 0
+        label = p.name
+        if p.inList then
+            label = label + "  [" + predictDest(p.name) + "]"
+            if present then
+                label = label + " (installed in " + loc + ")"
+            else if p.isDefault then
+                tick = 1
+            end if
+            if d != "" then label = label + " - " + d
+        else
+            label = label + "  (not available here)"
+        end if
+        cbId = "pkg" + gen + "_" + idx
+        cb = colPkgs.add_checkbox(cbId, label, tick)
+        if not p.inList then cb.set_enabled(false)
+        widgets.push(cb)
+        ids.push(cbId)
+        names.push(p.name)
+        idx = idx + 1
+    end for
+    res = {}
+    res.ids = ids
+    res.names = names
+    res.widgets = widgets
+    return res
+end function
+
+prepareRepo = function(aptc, ip)
+    res = {}
+    r1 = aptc.add_repo(ip, HACKSHOP_PORT)
+    if r1 == null then
+        res.error = "add_repo returned null (bad IP?)."
+        return res
+    end if
+    if typeof(r1) == "string" and r1 != "" and r1.indexOf("already added") == null then
+        res.error = "add_repo: " + r1
+        return res
+    end if
+    r2 = aptc.update
+    if typeof(r2) == "string" and r2 != "" then
+        res.error = "update: " + r2
+        return res
+    end if
+    listing = aptc.show(ip)
+    if listing == null then
+        res.error = "show returned null - no listing for " + ip + "."
+        return res
+    end if
+    if typeof(listing) != "string" then
+        res.error = "show returned a " + typeof(listing) + "."
+        return res
+    end if
+    if listing.indexOf("aptcache.bin") != null or listing.indexOf("Unknown error") != null or listing.indexOf("repository not found") != null or listing.indexOf("not found in any repository") != null then
+        res.error = "show: " + listing
+        return res
+    end if
+    res.listing = listing
+    return res
+end function
+
+readSources = function(comp)
+    f = comp.File(SOURCES_PATH)
+    if f == null then return null
+    return f.get_content
+end function
+
+writeSources = function(comp, content)
+    f = comp.File(SOURCES_PATH)
+    if f == null then
+        comp.touch("/etc/apt", "sources.txt")
+        f = comp.File(SOURCES_PATH)
+    end if
+    if f == null then return false
+    f.set_content(content)
+    return true
+end function
+
+// Clear every shop from sourceList (keeping official_server + structure).
+// Recreate the file if missing/empty; leave it alone if it isn't the JSON
+// we expect. Uses del_repo first, then a direct empty as a fallback.
+clearAllShops = function(st, label)
+    comp = st.comp
+    content = readSources(comp)
+    if content == null or content.trim == "" then
+        if writeSources(comp, DEFAULT_SOURCES) then
+            st.log = st.log + "[" + label + "] sources.txt was missing/empty - recreated it (official_server true, empty sourceList)." + char(10)
+        else
+            st.log = st.log + "[" + label + "] sources.txt missing and could NOT be recreated." + char(10)
+        end if
+        st.txtLog.set_value(st.log)
+        return
+    end if
+    si = content.indexOf("sourceList")
+    b1 = null
+    if si != null then b1 = content.indexOf("{", si)
+    if si == null or b1 == null then
+        st.log = st.log + "[" + label + "] sources.txt is not in the expected format - left untouched." + char(10)
+        st.txtLog.set_value(st.log)
+        return
+    end if
+    ips = extractSourceListIps(content)
+    if ips.len == 0 then return
+    for ip in ips
+        r = st.aptc.del_repo(ip)
+        if typeof(r) == "string" and r != "" then
+            st.log = st.log + "[" + label + "] del_repo " + ip + ": " + r + char(10)
+        end if
+    end for
+    content2 = readSources(comp)
+    if content2 == null then content2 = ""
+    if extractSourceListIps(content2).len > 0 then
+        content2 = emptySourceList(content2)
+        writeSources(comp, content2)
+    end if
+    final = extractSourceListIps(content2)
+    removed = []
+    for ip in ips
+        if final.indexOf(ip) == null then removed.push(ip)
+    end for
+    if removed.len > 0 then st.log = st.log + "[" + label + "] cleared " + removed.len + " shop(s): " + removed.join(", ") + char(10)
+    if final.len > 0 then st.log = st.log + "[" + label + "] WARNING could not remove: " + final.join(", ") + char(10)
+    st.txtLog.set_value(st.log)
+end function
+
+// Run the close clean-up, then print a confirmation to the TERMINAL that
+// reflects what sources.txt actually holds afterwards (so you don't have to
+// cat it). Only says "cleared" when the re-read shows no shops left.
+closeAndReport = function(st)
+    clearAllShops(st, "close")
+    content = readSources(st.comp)
+    if content == null then
+        print("hackshop: closed - sources.txt is missing (could not confirm).")
+        return
+    end if
+    left = extractSourceListIps(content)
+    if left.len == 0 then
+        print("hackshop: closed - cleared all hack shops from /etc/apt/sources.txt.")
+    else
+        print("hackshop: closed - WARNING, still in /etc/apt/sources.txt: " + left.join(", "))
+    end if
+end function
+
+// Open the in-game browser at `ip` (terminal mode).
+openBrowser = function(ip)
+    comp = get_shell.host_computer
+    candidates = ["/usr/bin/Browser.exe", current_path + "/Browser.exe", home_dir + "/Browser.exe"]
+    path = null
+    for c in candidates
+        if comp.File(c) != null then
+            path = c
+            break
+        end if
+    end for
+    if path == null then return "Browser.exe not found (looked in /usr/bin and here)."
+    res = get_shell.launch(path, ip)
+    if res == 1 then return null
+    if typeof(res) == "string" then return res
+    return "launch returned " + res + " (0 can mean the 2s launch cooldown)."
+end function
+
+// ---------- scan for a fresh shop (polls for Stop / window close) ----
+scanForShop = function(win, lblStatus, prog)
+    res = {}
+    res.found = null
+    res.attempts = 0
+    if get_router == null then
+        res.noNet = true
+        return res
+    end if
+    attempts = 0
+    while attempts < 100000
+        pe = win.poll_event
+        if pe != null then
+            if pe.type == "close" then
+                res.closed = true
+                return res
+            end if
+            if pe.id == "btnStop" then
+                res.stopped = true
+                break
+            end if
+        end if
+        attempts = attempts + 1
+        ip = randPublicIp
+        r = get_router(ip)
+        if r != null and typeof(r) != "string" then
+            if findHackshopPort(r) != null then
+                res.found = ip
+                break
+            end if
+        end if
+        if attempts % 10 == 0 then
+            lblStatus.set_text("Scanning... " + attempts + " addresses tried")
+            prog.set_value((attempts % 100) / 100.0)
+        end if
+    end while
+    res.attempts = attempts
+    return res
+end function
+
+// Clear old shops, add `ip`, read it, build package rows.
+doActivate = function(st, ip)
+    st.lblStatus.set_text("Clearing old repos and adding " + ip + "...")
+    clearAllShops(st, "pre-add")
+    res = prepareRepo(st.aptc, ip)
+    if res.hasIndex("error") then
+        st.log = st.log + "ERROR: " + res.error + char(10)
+        st.txtLog.set_value(st.log)
+        st.lblStatus.set_text("Could not read the repo - see log.")
+        return
+    end if
+    st.log = st.log + "Repo " + ip + " added and updated; listing retrieved." + char(10)
+    st.pkgData = buildPkgData(res.listing)
+    st.pkgGen = st.pkgGen + 1
+    built = buildRows(st.colPkgs, st.comp, st.pkgData, st.pkgWidgets, st.pkgGen)
+    st.pkgWidgets = built.widgets
+    st.pkgIds = built.ids
+    st.pkgNames = built.names
+    nInList = 0
+    for p in st.pkgData
+        if p.inList then nInList = nInList + 1
+    end for
+    st.lblStatus.set_text("Repo ready: " + nInList + " package(s). Tick and press Install ticked.")
+    st.log = st.log + "Offering " + nInList + " package(s)." + char(10)
+    st.txtLog.set_value(st.log)
+end function
+
+// ---------- the installer window (hackshop init) ---------------------
+runInit = function(ipArg)
+    aptc = include_lib("/lib/aptclient.so")
+    if aptc == null then aptc = include_lib(current_path + "/aptclient.so")
+
+    win = create_window("Hack Shop Installer", 520, 520)
+    win.add_label("lblTitle", "HACK SHOP INSTALLER")
+
+    if aptc == null then
+        win.add_label("lblErr", "aptclient.so not found in /lib or here - cannot continue.")
+        win.add_button("btnClose", "Close")
+        win.show
+        while true
+            ev = win.wait_event
+            if ev == null then continue
+            if ev.type == "close" or ev.id == "btnClose" then
+                win.close
+                return
+            end if
+        end while
+    end if
+
+    comp = get_shell.host_computer
+
+    lblStatus = win.add_label("lblStatus", "Starting...")
+    prog = win.add_progress("prog", 0)
+
+    ipStart = ""
+    if ipArg != null then ipStart = ipArg
+    inpIp = win.add_input("inpIp", ipStart, 0)
+
+    rowTop = win.add_row("rowTop")
+    rowTop.add_button("btnFind", "Find hack shop")
+    rowTop.add_button("btnUseIp", "Use this IP")
+    rowTop.add_button("btnStop", "Stop scan")
+
+    win.add_label("lblPkgs", "Packages (tick to install; .so -> /lib, programs -> /bin):")
+    colPkgs = win.add_column("colPkgs")
+
+    win.add_label("lblLog", "Log:")
+    txtLog = win.add_textarea("txtLog", "", 5)
+
+    rowBot = win.add_row("rowBot")
+    rowBot.add_button("btnInstall", "Install ticked")
+    rowBot.add_button("btnClose", "Close")
+
+    win.show
+
+    st = {}
+    st.aptc = aptc
+    st.comp = comp
+    st.colPkgs = colPkgs
+    st.lblStatus = lblStatus
+    st.txtLog = txtLog
+    st.log = ""
+    st.pkgIds = []
+    st.pkgNames = []
+    st.pkgWidgets = []
+    st.pkgData = []
+    st.pkgGen = 0
+
+    if active_user != "root" then
+        st.log = st.log + "NOTE: you are '" + active_user + "', not root. Installing and repo changes need root." + char(10)
+    end if
+    txtLog.set_value(st.log)
+
+    // clear any old / leftover shops right away (and recreate the file if gone)
+    clearAllShops(st, "start")
+
+    // auto-find a fresh shop (or use the passed IP)
+    if ipArg != null then
+        inpIp.set_value(ipArg)
+        doActivate(st, ipArg)
+    else
+        lblStatus.set_text("Finding a fresh hack shop...")
+        sc = scanForShop(win, lblStatus, prog)
+        if sc.hasIndex("closed") then
+            closeAndReport(st)
+            win.close
+            return
+        end if
+        if sc.hasIndex("noNet") then
+            st.log = st.log + "No internet connection - type an IP or connect a network." + char(10)
+            txtLog.set_value(st.log)
+            lblStatus.set_text("No internet connection.")
+        else if sc.found != null then
+            inpIp.set_value(sc.found)
+            prog.set_value(1)
+            st.log = st.log + "Found hack shop at " + sc.found + " after " + sc.attempts + " addresses." + char(10)
+            txtLog.set_value(st.log)
+            doActivate(st, sc.found)
+        else
+            lblStatus.set_text("No shop found - press Find to try again.")
+            st.log = st.log + "No hack shop found after " + sc.attempts + " addresses." + char(10)
+            txtLog.set_value(st.log)
+        end if
+    end if
+
+    // ---- main event loop
+    while true
+        ev = win.wait_event
+        if ev == null then continue
+        if ev.type == "close" then
+            closeAndReport(st)
+            return
+        end if
+
+        id = ev.id
+
+        if id == "btnClose" then
+            closeAndReport(st)
+            win.close
+            return
+
+        else if id == "btnFind" then
+            lblStatus.set_text("Finding a fresh hack shop...")
+            sc = scanForShop(win, lblStatus, prog)
+            if sc.hasIndex("closed") then
+                closeAndReport(st)
+                return
+            end if
+            if sc.hasIndex("noNet") then
+                st.log = st.log + "No internet connection." + char(10)
+                txtLog.set_value(st.log)
+                lblStatus.set_text("No internet connection.")
+            else if sc.found != null then
+                inpIp.set_value(sc.found)
+                prog.set_value(1)
+                st.log = st.log + "Found hack shop at " + sc.found + " after " + sc.attempts + " addresses." + char(10)
+                txtLog.set_value(st.log)
+                doActivate(st, sc.found)
+            else
+                prog.set_value(0)
+                lblStatus.set_text("No shop found - press Find to try again.")
+                st.log = st.log + "No hack shop found after " + sc.attempts + " addresses." + char(10)
+                txtLog.set_value(st.log)
+            end if
+
+        else if id == "btnUseIp" then
+            typed = ""
+            if ev.values.hasIndex("inpIp") then typed = ev.values["inpIp"].trim
+            if typed == "" then
+                st.log = st.log + "Type an IP first, or press Find." + char(10)
+                txtLog.set_value(st.log)
+            else if is_valid_ip(typed) != 1 then
+                st.log = st.log + typed + " is not a valid IP." + char(10)
+                txtLog.set_value(st.log)
+            else
+                doActivate(st, typed)
+            end if
+
+        else if id == "btnInstall" then
+            if st.pkgIds.len == 0 then
+                st.log = st.log + "Nothing to install yet - find a repo first." + char(10)
+                txtLog.set_value(st.log)
+            else
+                vals = ev.values
+                anyTicked = false
+                st.log = st.log + "--- Installing ticked packages ---" + char(10)
+                txtLog.set_value(st.log)
+                k = 0
+                for pid in st.pkgIds
+                    ticked = false
+                    if vals.hasIndex(pid) then
+                        if vals[pid] == 1 then ticked = true
+                    end if
+                    if ticked then
+                        anyTicked = true
+                        nm = st.pkgNames[k]
+                        lblStatus.set_text("Installing " + nm + " ...")
+                        r = aptc.install(nm)
+                        if r == 1 then
+                            loc = findInstalledLoc(comp, nm)
+                            where = "?"
+                            if loc != null then where = loc
+                            st.log = st.log + "OK    " + nm + " -> " + where + "/" + nm + char(10)
+                        else if typeof(r) == "string" then
+                            st.log = st.log + "FAIL  " + nm + ": " + r + char(10)
+                        else
+                            st.log = st.log + "FAIL  " + nm + ": install returned " + r + char(10)
+                        end if
+                        txtLog.set_value(st.log)
+                    end if
+                    k = k + 1
+                end for
+                if not anyTicked then
+                    st.log = st.log + "Nothing was ticked." + char(10)
+                else
+                    st.log = st.log + "Done." + char(10)
+                    st.pkgGen = st.pkgGen + 1
+                    built = buildRows(colPkgs, comp, st.pkgData, st.pkgWidgets, st.pkgGen)
+                    st.pkgWidgets = built.widgets
+                    st.pkgIds = built.ids
+                    st.pkgNames = built.names
+                end if
+                txtLog.set_value(st.log)
+                lblStatus.set_text("Install finished - see log.")
+            end if
+        end if
+    end while
+end function
+
+// =====================================================================
+//  command-line dispatch
+// =====================================================================
+arg = ""
+if params.len > 0 then arg = params[0].lower
+
+if arg == "-h" or arg == "--help" or arg == "-help" or arg == "help" then
+    print("hackshop - Grey Hack hack shop finder & installer")
+    print("")
+    print("Finds a router with the hack shop service on port " + HACKSHOP_PORT + ".")
+    print("")
+    print("Usage:")
+    print("  hackshop             Scan random public IPs, print the shop IP and open")
+    print("                       the in-game browser there (terminal). Ctrl+C to stop.")
+    print("  hackshop <maxTries>  As above, stop after <maxTries> addresses.")
+    print("  hackshop init        Open the INSTALLER WINDOW: auto-find a FRESH shop,")
+    print("                       add it as an apt repo, update, then tick which packages")
+    print("                       to install. .so libs go to /lib, programs to /bin. Every")
+    print("                       shop is cleared from sources.txt on open and on close.")
+    print("                       metaxploit.so, crypto.so, librshell.so ticked when")
+    print("                       stocked. Installing needs root.")
+    print("  hackshop init <ip>   As above, using <ip> (skips the scan).")
+    print("  hackshop -h          Show this help and exit.")
+    exit
+end if
+
+if arg == "init" then
+    ipArg = null
+    if params.len > 1 then ipArg = params[1]
+    runInit(ipArg)
+    exit
+end if
+
+// ---------- terminal hack shop finder (default / <maxTries>) ----------
+maxTries = 100000
+if params.len > 0 then
+    n = params[0].to_int
+    if n > 0 then maxTries = n
+end if
+
+print("Hack shop finder - scanning random public IPs for port " + HACKSHOP_PORT + ".")
+print("Press Ctrl+C to stop.")
+print("")
+
+ownRouter = get_router
+if ownRouter == null then
+    exit("No internet connection detected. Connect to a network first, then run again.")
+end if
+
+attempts = 0
+found = null
+foundInfo = ""
+while attempts < maxTries
+    attempts = attempts + 1
+    ip = randPublicIp
+    r = get_router(ip)
+    if r != null and typeof(r) != "string" then
+        hp = findHackshopPort(r)
+        if hp != null then
+            found = ip
+            info = port_info(r, hp)
+            if info != null then foundInfo = info
+            break
+        end if
+    end if
+    if attempts % PROGRESS_EVERY == 0 then print("  ...tried " + attempts + " addresses, still looking")
+end while
+
+print("")
+if found == null then
+    print("No hack shop found after " + attempts + " addresses.")
+else
+    print("=====================================")
+    print("  HACK SHOP FOUND")
+    print("  IP:      " + found)
+    if foundInfo != "" then print("  Service: " + foundInfo)
+    print("  (found after " + attempts + " addresses)")
+    print("=====================================")
+    print("Opening the browser at " + found + " ...")
+    err = openBrowser(found)
+    if err == null then
+        print("Browser opened at " + found + ".")
+    else
+        print("Could not open the browser automatically: " + err)
+        print("Paste " + found + " into the in-game browser yourself.")
+    end if
+end if
