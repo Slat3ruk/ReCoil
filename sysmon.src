@@ -1,0 +1,622 @@
+// =====================================================================
+//  sysmon.src  -  Grey Hack / GreyScript  -  windowed system monitor
+//  Single-player (works in MP too; MP only adds the risk of being
+//  hacked back). Real-time process + resource monitor for the player's
+//  OWN in-game computer.
+//
+//  Window:
+//    * header: hostname, active user, internet status, and who is
+//      logged in (see "LOGGED-IN USERS" note below)
+//    * an amber GUEST SESSION ACTIVE alert line, shown only while a guest
+//      account has a process running (guest rows are also marked in the
+//      table - set_color can't tint a label or a list cell, only a row)
+//    * CPU + RAM utilization bars that sweep green -> amber -> red as they
+//      fill (set_color on a progress bar - documented, first in-game test)
+//    * a live process table (busiest CPU first) laid out as FIVE aligned
+//      columns - CPU% | MEM% | PID | USER | COMMAND - each its own list
+//      with its own header, sharing one selection (so a proportional
+//      font still lines up; one space-padded list does NOT - see v2 note)
+//    * a one-line "Selected:" readout + a RED kill button for the
+//      selected process (two-click confirm, like the Wi-Fi suite purge)
+//    * controls: Refresh now, Pause/Resume auto-refresh, an interval box
+//    * a status line (a kill result is held on it until the next action)
+//
+//  KILL: comp.close_program(pidNumber) -> 1 ok / 0 no-such-PID / a
+//  string with the reason on failure (e.g. not owner & not root) / null
+//  if the PID isn't a number. The confirm is BOUND to the PID captured on
+//  the first click, so a refresh/re-sort between clicks can't kill a
+//  different process; auto-refresh also pauses while a kill is armed.
+//  Core processes (kernel_task / Xorg) and the monitor/terminal itself
+//  get an extra warning - the exact in-game effect of killing those is
+//  UNTESTED from here, so whatever the game returns is shown verbatim.
+//
+//  DATA SOURCE (all from the OFFICIAL API, authoritative):
+//    comp = get_shell.host_computer
+//    comp.show_procs -> a string: a header line, then one line per
+//      process, each "USER PID CPU MEM COMMAND" (COMMAND may hold spaces).
+//      CPU/MEM already carry a trailing "%". We split on char(10), drop
+//      the header, split each row on " ".
+//    comp.get_name          -> hostname
+//    comp.is_network_active -> 1 online / 0 offline
+//    active_user (global)   -> the user running this script
+//
+//  TWO HONEST LIMITS - these are NOT guesses dressed up as readings:
+//    1. CPU% and RAM% TOTALS: the game exposes NO direct "total CPU" or
+//       "total RAM" reading. The only honest figure is the SUM of the
+//       per-process CPU% / MEM% columns from show_procs, which is exactly
+//       what the bars show. (These columns already read as percentages.)
+//    2. "LOGGED-IN USERS": the game exposes no direct sessions reading,
+//       so - like the community 5hell suite (contrib.5pk.src) - we read
+//       the owners of the desktop-session processes dsession/Xorg as the
+//       logged-in users, and flag a root-owned dsession as [ADMIN ONLINE].
+//       A machine running Xorg is a player's PC (home pc). This is a
+//       derived reading from show_procs, not a direct session count.
+//       (Note: dsession/Xorg/kernel_task are "protected" only as process
+//       NAMES - you can't name your own process that - which does NOT
+//       mean they can't be killed, so the kill warnings above still hold.)
+//
+//  Window API: official greybel-rs reference, Grey Hack 0.9.7442+.
+//  show_procs is non-blocking, so this window stays fully responsive
+//  through every refresh.  v1 ran in Burt's game (numbers landed in the
+//  right columns); v2 switches the single padded list for the 5-column
+//  layout + adds the USER column - UNTESTED, test and report.
+//
+//  Reserved names window/container/widget are NOT used. ONE window per
+//  program, so don't run another windowed script alongside it.
+// =====================================================================
+
+PROC_CAP = 78          // 5 lists x 78 = 390, under the 400-items-total cap
+
+// ---------- command-line arguments (handled BEFORE opening the window) ----------
+//   (no arg)   open the monitor
+//   testguest  open with a fake GUEST row to preview the guest highlighting
+//   -h / help  print help to the terminal and exit (no window)
+arg = ""
+if params.len > 0 then arg = params[0].lower
+
+if arg == "-h" or arg == "--help" or arg == "-help" or arg == "help" then
+    print("sysmon - Grey Hack System Monitor")
+    print("")
+    print("A real-time process and resource monitor for your own computer, in a window.")
+    print("It shows:")
+    print("  - Who is logged in: owners of the desktop-session processes (dsession/Xorg),")
+    print("    with [ADMIN ONLINE] flagged when a root dsession is present.")
+    print("  - A GUEST SESSION alert (amber) whenever a guest account has a process running;")
+    print("    guest rows are also marked >> guest << in the table.")
+    print("  - CPU and RAM usage bars that sweep green -> amber -> red as they fill. The")
+    print("    totals are summed from the per-process CPU%/MEM% columns (the game gives no")
+    print("    direct total), so they reflect the processes listed.")
+    print("  - A live table of processes, busiest CPU first: CPU%, MEM%, PID, USER, COMMAND.")
+    print("  - Click a process to select it; the red 'Kill selected process' button then asks")
+    print("    once more (naming the process) before closing it. Core processes get a warning.")
+    print("")
+    print("Controls: 'Refresh now', 'Pause'/'Resume' auto-refresh, and an interval box (seconds).")
+    print("")
+    print("Usage:")
+    print("  sysmon            Open the monitor.")
+    print("  sysmon testguest  Open with a fake GUEST row, to preview the guest highlighting.")
+    print("                    That row is screen-only and cannot be killed.")
+    print("  sysmon -h         Show this help and exit (does not open the window).")
+    exit
+end if
+
+// Test/preview mode: "sysmon testguest" injects a FAKE guest row into the
+// table so the guest highlighting (row marker + alert line) can be seen
+// without an actual guest logging in. The fake row is screen-only and the
+// kill button refuses to act on it. (Bars stay real - fill RAM by opening
+// terminals to see the colour climb.)
+testGuest = false
+if arg == "testguest" then
+    testGuest = true
+else if arg != "" then
+    print("sysmon: unknown argument '" + params[0] + "'.")
+    print("Try 'sysmon -h' for help.")
+    exit
+end if
+
+// ---------- helpers ----------
+getComputer = function()
+    return get_shell.host_computer
+end function
+
+// Split on a single space but DROP empty tokens, so runs of spaces in
+// the show_procs output never shift the columns.
+splitClean = function(line)
+    out = []
+    for tok in line.split(" ")
+        if tok != "" then out.push(tok)
+    end for
+    return out
+end function
+
+// Strip one trailing "%" if present, then cast to a number (val handles
+// decimals like "2.5"; invalid -> 0).
+pctToNum = function(s)
+    if s == null then return 0
+    if s.len > 0 and s[-1] == "%" then s = s[:-1]
+    return val(s)
+end function
+
+// Read + parse show_procs. Returns a map:
+//   {procs: [ {user,pid,cpu,mem,command,cpuNum,memNum} ... ],
+//    cpu: totalCpuNum, ram: totalRamNum, users: countOfDistinctOwners}
+// procs is sorted busiest-CPU first and capped at PROC_CAP.
+readProcs = function()
+    comp = getComputer()
+    raw = comp.show_procs
+    res = {}
+    res.procs = []
+    res.cpu = 0
+    res.ram = 0
+    res.loggedUsers = []       // owners of a dsession/Xorg process = logged-in users
+    res.adminOnline = false    // a root-owned dsession = an admin session
+    res.guestPresent = false   // any process owned by "guest"
+    if raw == null or typeof(raw) != "string" then return res
+    lines = raw.split(char(10))
+    tcpu = 0
+    tram = 0
+    loggedSeen = {}
+    i = 1                                   // drop the header line
+    while i < lines.len
+        line = lines[i]
+        i = i + 1
+        if line == "" then continue
+        p = splitClean(line)
+        if p.len < 5 then continue
+        m = {}
+        m.user = p[0]
+        m.pid  = p[1]
+        m.cpu  = p[2]
+        m.mem  = p[3]
+        cmd = p[4]                          // COMMAND may contain spaces
+        j = 5
+        while j < p.len
+            cmd = cmd + " " + p[j]
+            j = j + 1
+        end while
+        m.command = cmd
+        m.fake = false
+        m.cpuNum = pctToNum(p[2])
+        m.memNum = pctToNum(p[3])
+        tcpu = tcpu + m.cpuNum
+        tram = tram + m.memNum
+        // "Logged in" = owners of a desktop-session process. The 5hell
+        // suite (contrib.5pk.src) reads dsession/Xorg owners as the
+        // logged-in users, and a root dsession as an active admin.
+        if m.command == "dsession" or m.command == "Xorg" then
+            if not loggedSeen.hasIndex(m.user) then
+                loggedSeen[m.user] = true
+                res.loggedUsers.push(m.user)
+            end if
+        end if
+        if m.user == "root" and m.command == "dsession" then res.adminOnline = true
+        if m.user == "guest" then res.guestPresent = true
+        res.procs.push(m)
+    end while
+    res.procs.sort("cpuNum", 0)             // busiest CPU first
+    if res.procs.len > PROC_CAP then res.procs = res.procs[:PROC_CAP]
+    // Test preview: a fake, screen-only guest row (see testGuest at top).
+    if testGuest then
+        fake = {}
+        fake.user = "guest"
+        fake.pid = "testguest"      // non-numeric on purpose; never a real PID
+        fake.cpu = "0.0%"
+        fake.mem = "5.0%"
+        fake.command = "dsession (TEST)"
+        fake.fake = true
+        fake.cpuNum = 0
+        fake.memNum = 0
+        res.procs.push(fake)
+        res.guestPresent = true
+        if res.loggedUsers.indexOf("guest") == null then res.loggedUsers.push("guest")
+    end if
+    res.cpu = tcpu
+    res.ram = tram
+    return res
+end function
+
+// Clamp a 0..100 percentage to a 0..1 progress value.
+toBar = function(pct)
+    v = pct / 100
+    if v < 0 then v = 0
+    if v > 1 then v = 1
+    return v
+end function
+
+// A byte (0..255) as a 2-digit lowercase hex string.
+hex2 = function(v)
+    v = floor(v)
+    if v < 0 then v = 0
+    if v > 255 then v = 255
+    digits = "0123456789abcdef"
+    return digits[floor(v / 16)] + digits[v % 16]
+end function
+
+// Colour for a utilization bar: a smooth sweep green -> amber -> red as the
+// fraction f (0..1) rises. set_color is documented for progress bars but
+// so far only PROVEN on buttons in-game, so this is the first real test of
+// it on a progress widget.
+barColor = function(f)
+    if f < 0 then f = 0
+    if f > 1 then f = 1
+    if f < 0.5 then
+        t = f / 0.5                 // green -> amber
+        r = 0   + (255 - 0)   * t
+        g = 200 + (170 - 200) * t
+        b = 60  + (0   - 60)  * t
+    else
+        t = (f - 0.5) / 0.5         // amber -> red
+        r = 255 + (204 - 255) * t
+        g = 170 + (40  - 170) * t
+        b = 0   + (40  - 0)   * t
+    end if
+    return "#" + hex2(r) + hex2(g) + hex2(b)
+end function
+
+// Truncate a command for its (narrower) column; the "Selected:" line
+// always shows the full command.
+shortCmd = function(cmd)
+    if cmd.len > 22 then return cmd[:21] + "~"
+    return cmd
+end function
+
+// ---------- module-level state ----------
+procs         = []         // parallel to the list widgets (the maps above)
+selectedPid   = ""         // PID string kept selected across refreshes
+autoRefresh   = true
+interval      = 2          // seconds between auto-refreshes
+elapsed       = 0.0
+running       = true
+killArmedPid  = ""         // PID the kill confirm is bound to ("" = not armed)
+killArmedName = ""         // its command, for the confirm message
+statusHold    = false      // keep the current status line (e.g. a kill result)
+                           // on screen through refreshes, until the next action
+TICK          = 0.2
+
+// ---------- build the window ----------
+win = create_window("System Monitor", 660, 760)
+win.add_label("title", "System Monitor  -  " + getComputer().get_name + "  (" + active_user + ")")
+netLbl   = win.add_label("net", "Internet: ...")
+usersLbl = win.add_label("users", "Logged in: ...")
+
+// Guest alert: a coloured ROW (set_color works on rows) holding a label.
+// Shown amber only while a guest has a process; blanked + dimmed otherwise.
+// (set_color can't colour a label or a list cell, so guest ROWS in the
+// table get a text marker instead - see refreshTable.)
+guestRow = win.add_row("guestrow")
+guestLbl = guestRow.add_label("guestmsg", "")
+
+cpuRow = win.add_row("cpurow")
+cpuRow.add_label("cpuname", "CPU")
+cpuBar = cpuRow.add_progress("cpubar")
+cpuPct = win.add_label("cpupct", "CPU: ...")
+
+ramRow = win.add_row("ramrow")
+ramRow.add_label("ramname", "RAM")
+ramBar = ramRow.add_progress("rambar")
+ramPct = win.add_label("rampct", "RAM: ...")
+
+// ---- process table: one column (header label + list) per field ----
+LIST_ROWS = 12
+tableRow = win.add_row("table")
+
+colCpu = tableRow.add_column("colcpu")
+colCpu.add_label("hcpu", "CPU%")
+listCpu = colCpu.add_list("lcpu", [], -1, LIST_ROWS)
+
+colMem = tableRow.add_column("colmem")
+colMem.add_label("hmem", "MEM%")
+listMem = colMem.add_list("lmem", [], -1, LIST_ROWS)
+
+colPid = tableRow.add_column("colpid")
+colPid.add_label("hpid", "PID")
+listPid = colPid.add_list("lpid", [], -1, LIST_ROWS)
+
+colUser = tableRow.add_column("coluser")
+colUser.add_label("huser", "USER")
+listUser = colUser.add_list("luser", [], -1, LIST_ROWS)
+
+colCmd = tableRow.add_column("colcmd")
+colCmd.add_label("hcmd", "COMMAND")
+listCmd = colCmd.add_list("lcmd", [], -1, LIST_ROWS)
+
+// all five lists, so we can set items / selection on them together
+lists   = [listCpu, listMem, listPid, listUser, listCmd]
+listIds = ["lcpu", "lmem", "lpid", "luser", "lcmd"]
+
+selLbl  = win.add_label("sel", "Selected: none  -  click a process in the table.")
+killBtn = win.add_button("kill", "Kill selected process")
+
+ctl = win.add_row("ctl")
+refreshBtn = ctl.add_button("refresh", "Refresh now")
+pauseBtn   = ctl.add_button("pause", "Pause")
+ctl.add_label("evlbl", "every")
+ctl.add_input("intv", "2")
+ctl.add_label("seclbl", "sec")
+
+status = win.add_label("status", "Starting...")
+win.show
+killBtn.set_color("#cc3333")   // red, like the Wi-Fi suite's emergency/purge buttons
+
+// ---------- view updates ----------
+setStatus = function(msg)
+    status.set_text(msg)
+end function
+
+refreshState = function()
+    if autoRefresh then return "on (every " + interval + "s)"
+    return "paused"
+end function
+
+// Build the "Logged in" header line from a readProcs() result. Logged-in
+// users are the owners of desktop-session processes (dsession/Xorg); a
+// root dsession is flagged as an active admin.
+loggedInText = function(res)
+    names = res.loggedUsers
+    if names.len == 0 then
+        base = "Logged in: none detected (no dsession/Xorg process)"
+    else if names.len <= 6 then
+        list = names[0]
+        k = 1
+        while k < names.len
+            list = list + ", " + names[k]
+            k = k + 1
+        end while
+        base = "Logged in: " + list
+    else
+        base = "Logged in: " + names.len + " users"
+    end if
+    if res.adminOnline then base = base + "   [ADMIN ONLINE]"
+    return base
+end function
+
+// Look up the currently selected process map, or null if none / gone.
+selectedProc = function()
+    if selectedPid == "" then return null
+    for m in procs
+        if m.pid == selectedPid then return m
+    end for
+    return null
+end function
+
+// One-line readout of the selected process (replaces the old details box,
+// which just repeated the table).
+updateSelLine = function()
+    m = selectedProc
+    if m == null then
+        if selectedPid == "" then
+            selLbl.set_text("Selected: none  -  click a process in the table.")
+        else
+            selLbl.set_text("Selected: PID " + selectedPid + " is no longer running.")
+        end if
+        return
+    end if
+    selLbl.set_text("Selected: " + m.command + "   PID " + m.pid + "   user " + m.user + "   CPU " + m.cpu + "   MEM " + m.mem)
+end function
+
+// Point every column's list at row `idx` so the whole row highlights as
+// one selection, and remember that process's PID.
+selectRow = function(idx)
+    if idx < 0 or idx >= procs.len then return
+    for lst in lists
+        lst.set_value(idx)
+    end for
+    globals.selectedPid = procs[idx].pid
+    updateSelLine
+end function
+
+// An extra warning before killing process `m` (a proc map), or "" if none.
+// We can't read our own PID, and another user can run a sysmon too, so the
+// "this window" warning is only raised for a sysmon owned by the CURRENT
+// user, and even then worded as "may be" - never for another user's one.
+killWarning = function(m)
+    low = m.command.lower
+    if low.indexOf("kernel") != null then return "  WARNING: kernel_task is a core system process - killing it may crash or reboot this machine."
+    if low.indexOf("xorg") != null then return "  WARNING: Xorg is the desktop/graphics process - killing it may close your windows."
+    if low.indexOf("sysmon") != null and m.user == active_user then return "  WARNING: this is a System Monitor running as you (" + active_user + ") - it MAY be this very window; killing it would close it."
+    if low.indexOf("terminal") != null then return "  WARNING: killing a Terminal closes that terminal."
+    return ""
+end function
+
+// First click arms the kill (bound to the selected PID + name); any other
+// action cancels it (see the event loop). Auto-refresh pauses while armed
+// so the table can't re-sort out from under the confirm.
+armKill = function()
+    m = selectedProc
+    if m == null then
+        setStatus("Select a process first, then click Kill.")
+        return
+    end if
+    if m.fake then
+        setStatus("That's the TEST guest row (preview only) - not a real process, so it can't be killed.")
+        return
+    end if
+    globals.killArmedPid  = m.pid
+    globals.killArmedName = m.command
+    killBtn.set_text("Confirm kill?")
+    setStatus("Kill " + m.command + " (PID " + m.pid + ")? Click Kill again to confirm. Any other action cancels." + killWarning(m))
+end function
+
+// Cancel a pending kill confirm.
+disarmKill = function()
+    if killArmedPid != "" then
+        globals.killArmedPid  = ""
+        globals.killArmedName = ""
+        killBtn.set_text("Kill selected process")
+    end if
+end function
+
+// Second click: kill the PID captured when armed (NOT whatever is selected
+// now), then report exactly what the game returned.
+doKill = function()
+    pidStr = killArmedPid
+    name   = killArmedName
+    globals.killArmedPid  = ""
+    globals.killArmedName = ""
+    killBtn.set_text("Kill selected process")
+    globals.statusHold = true       // keep the result on screen past refreshes
+    pidNum = pidStr.to_int
+    if typeof(pidNum) != "number" then
+        setStatus("Can't kill: PID '" + pidStr + "' isn't numeric.")
+        return
+    end if
+    res = getComputer().close_program(pidNum)
+    if res == 1 then
+        setStatus("Killed " + name + " (PID " + pidStr + ").")
+        if pidStr == selectedPid then globals.selectedPid = ""
+        doRefresh
+    else if res == 0 then
+        setStatus("No process with PID " + pidStr + " - it had already exited.")
+        doRefresh
+    else if typeof(res) == "string" then
+        setStatus("Couldn't kill " + name + " (PID " + pidStr + "): " + res)
+    else
+        setStatus("Kill of " + name + " (PID " + pidStr + ") returned " + res + " - unexpected; check the process.")
+    end if
+end function
+
+// Rebuild all five column lists from `procs`. set_items resets each
+// list's selection, so we re-select the row for the remembered PID by
+// its NEW index (survives reordering, unlike a raw index).
+refreshTable = function()
+    cpuItems  = []
+    memItems  = []
+    pidItems  = []
+    userItems = []
+    cmdItems  = []
+    reSel = -1
+    idx = 0
+    for m in procs
+        cpuItems.push(m.cpu)
+        memItems.push(m.mem)
+        pidItems.push(m.pid)
+        uc = m.user
+        if m.user == "guest" then uc = ">> guest <<"   // text marker (can't colour a list cell)
+        userItems.push(uc)
+        cmdItems.push(shortCmd(m.command))
+        if m.pid == selectedPid then reSel = idx
+        idx = idx + 1
+    end for
+    listCpu.set_items(cpuItems)
+    listMem.set_items(memItems)
+    listPid.set_items(pidItems)
+    listUser.set_items(userItems)
+    listCmd.set_items(cmdItems)
+    if reSel >= 0 then
+        for lst in lists
+            lst.set_value(reSel)
+        end for
+    end if
+end function
+
+// Pull fresh data and repaint everything.
+doRefresh = function()
+    res = readProcs()
+    globals.procs = res.procs
+    cpuFrac = toBar(res.cpu)
+    ramFrac = toBar(res.ram)
+    cpuBar.set_value(cpuFrac)
+    cpuBar.set_color(barColor(cpuFrac))   // green -> amber -> red as it fills
+    ramBar.set_value(ramFrac)
+    ramBar.set_color(barColor(ramFrac))
+    cpuPct.set_text("CPU: " + floor(res.cpu) + "%  (summed from " + procs.len + " processes)")
+    ramPct.set_text("RAM: " + floor(res.ram) + "%  (summed)")
+    if getComputer().is_network_active then
+        netLbl.set_text("Internet: online")
+    else
+        netLbl.set_text("Internet: offline")
+    end if
+    usersLbl.set_text(loggedInText(res))
+    // Guest alert line: amber + text only while a guest has a process.
+    if res.guestPresent then
+        guestRow.set_color("#cc6600")
+        guestLbl.set_text("GUEST SESSION ACTIVE - a guest account has a process running.")
+    else
+        guestRow.set_color("#2d2d2d")
+        guestLbl.set_text("")
+    end if
+    refreshTable
+    updateSelLine
+    // Don't clobber a held message (e.g. a kill result) with the routine line.
+    if not statusHold then
+        if procs.len == 0 then
+            setStatus("show_procs returned nothing - are you root? ps needs it on some machines.")
+        else
+            setStatus(procs.len + " process(es). Auto-refresh " + refreshState() + ".")
+        end if
+    end if
+end function
+
+// Is `id` one of the five table lists? Returns its value from the event,
+// or -1 if the event isn't from a table list.
+tableListIndex = function(ev)
+    for lid in listIds
+        if ev.id == lid then
+            v = ev.values[lid]
+            if typeof(v) == "number" then return v
+            return -1
+        end if
+    end for
+    return -2                      // sentinel: not a table list at all
+end function
+
+// ---------- initial paint ----------
+doRefresh
+
+// ---------- event / refresh loop ----------
+while running
+    ev = win.poll_event
+    if ev != null then
+        // A new action releases any held status (e.g. a kill result) so the
+        // routine status line can resume; doKill re-holds its own result.
+        globals.statusHold = false
+        // Any action other than a 2nd click on the kill button cancels a
+        // pending kill confirm (mirrors the Wi-Fi suite's purge).
+        if not (ev.type == "click" and ev.id == "kill") then disarmKill
+        if ev.type == "close" then
+            running = false
+        else if ev.id == "kill" then
+            if killArmedPid == "" then
+                armKill
+            else
+                doKill
+            end if
+        else if ev.id == "refresh" then
+            doRefresh
+            globals.elapsed = 0.0
+        else if ev.id == "pause" then
+            globals.autoRefresh = not autoRefresh
+            if autoRefresh then
+                pauseBtn.set_text("Pause")
+            else
+                pauseBtn.set_text("Resume")
+            end if
+            setStatus("Auto-refresh " + refreshState() + ".")
+        else if ev.id == "intv" and ev.type == "submit" then
+            n = ev.values.intv.to_int
+            if typeof(n) == "number" and n > 0 then
+                globals.interval = n
+                setStatus("Refresh interval set to " + n + "s.")
+            else
+                setStatus("Interval must be a whole number of seconds > 0.")
+            end if
+        else if ev.type == "change" then
+            ti = tableListIndex(ev)
+            if ti >= 0 then selectRow(ti)
+        end if
+    end if
+
+    // Pause auto-refresh while a kill is armed so the table can't re-sort
+    // mid-confirm (the kill is bound to the captured PID anyway).
+    if autoRefresh and running and killArmedPid == "" then
+        globals.elapsed = elapsed + TICK
+        if elapsed >= interval then
+            globals.elapsed = 0.0
+            doRefresh
+        end if
+    end if
+
+    wait(TICK)
+end while
+
+win.close
