@@ -53,7 +53,7 @@
 //
 // =====================================================================
 
-RECOIL_VERSION = "2.44"
+RECOIL_VERSION = "2.45"
 
 // ---------- command-line arguments (handled BEFORE loading libs) ----------
 arg0 = ""
@@ -88,6 +88,7 @@ if arg0 == "-h" or arg0 == "--help" or arg0 == "-help" or arg0 == "help" then
     print("  routes [clear]                 List routes remembered across runs.")
     print("  go <#N>                        Re-enter a saved target - replays the cached")
     print("                                 way in, falls back to a full probe if it changed.")
+    print("  exploitdb [clear]              Learned way-ins by service+version (also edb).")
     print("  ports   info   help   clear   exit")
     print("")
     print("A context line (route + access level) shows above every prompt.")
@@ -174,6 +175,7 @@ import_code("modules/recoil_handoff.src")
 import_code("modules/recoil_files.src")
 import_code("modules/recoil_intel.src")
 import_code("modules/recoil_resume.src")
+import_code("modules/recoil_exploitdb.src")
 
 
 // ---------- command loop ---------------------------------------------
@@ -231,6 +233,8 @@ while true
         print("                                runs); 'routes clear yes' empties them")
         print("  go <#N>                       re-enter a saved target: replay the cached")
         print("                                way in (falls back to a full probe if it changed)")
+        print("  exploitdb [clear]             learned way-ins by service+version (also edb);")
+        print("                                the cracker swaps to a known lib+mode first")
         print("  creds #N / clean #N / root #N recall saved route N from 'routes'")
         print("  ports                         reprint last scan")
         print("  info                current target / last shell")
@@ -548,6 +552,12 @@ while true
         arg2 = ""
         if tok.len >= 3 then arg2 = tok[2].lower
         doRoutes(sub, arg2)
+    else if cmd == "exploitdb" or cmd == "edb" then
+        sub = ""
+        if tok.len >= 2 then sub = tok[1].lower
+        arg2 = ""
+        if tok.len >= 3 then arg2 = tok[2].lower
+        doExploitDB(sub, arg2)
     else if cmd == "go" or cmd == "resume" then
         if tok.len < 2 then
             print("usage: go <#N>   (re-enter a saved route; also go <pubIp> <localIp>)")
