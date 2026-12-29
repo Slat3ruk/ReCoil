@@ -52,7 +52,13 @@ replayLever = function(pub, local, win)
         if sess == null then return null
         mlib = sess.dump_lib
         if mlib == null then return null
+        if port > 0 then
+            globals.edbFireSvc = edbPortSvc(port)
+        else
+            globals.edbFireSvc = null
+        end if
         r = tryLibForVictim(mlib, local, mode)
+        globals.edbFireSvc = null
         if r == null then return null
         acc = {"kind": r.kind, "val": r.val, "ip": local}
         if not r.readable then
