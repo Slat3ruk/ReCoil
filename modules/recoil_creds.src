@@ -202,4 +202,5 @@ doCreds = function(pubIp, localIp, wantUser)
         end if
     end if
     print("  <color=#55FF55>done - " + creds.len + " credential(s).</color>")
+    autoIntel(pubIp, shownIp)
 end function

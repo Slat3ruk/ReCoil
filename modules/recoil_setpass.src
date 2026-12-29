@@ -206,6 +206,7 @@ doSetpass = function(pubIp, localIp, password, manualUser)
         if mpriv == "root" then nextStep = nextStep + ", or 'nuke' (that login is root)"
         print("  <color=#55FF55>  ROUTE IN: verified login as '" + manualUser + "' on " + localIp + " (priv " + mpriv + ") - stashed as lastAccess. " + nextStep + ".</color>")
         upsertRoute(pubIp, localIp, "setpass", [], "needs_clean", {"type": "creds"})
+        autoIntel(pubIp, localIp)
         return
     end if
 
@@ -342,4 +343,5 @@ doSetpass = function(pubIp, localIp, password, manualUser)
         print("  <color=#55FF55>  now 'creds " + pubIp + " " + localIp + "' to read passwd, or 'jump' to escalate to root for a nuke.</color>")
     end if
     upsertRoute(pubIp, localIp, "setpass", [], "needs_clean", {"type": "creds"})
+    autoIntel(pubIp, localIp)
 end function
