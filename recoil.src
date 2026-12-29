@@ -53,7 +53,7 @@
 //
 // =====================================================================
 
-RECOIL_VERSION = "2.55"
+RECOIL_VERSION = "2.56"
 
 // ---------- command-line arguments (handled BEFORE loading libs) ----------
 arg0 = ""
@@ -83,6 +83,7 @@ if arg0 == "-h" or arg0 == "--help" or arg0 == "-help" or arg0 == "help" then
     print("  browse [path]                  Interactive file browser window (also tree).")
     print("  find <name>                    Locate a file on the target by name (also locate).")
     print("  launch <path> [args]           Run a program on the target, e.g. a mission .exe (also run).")
+    print("  ded <pub> <dbLocal>            Database-edit mission: find the staff box, open the record viewer.")
     print("  fetch <pub> <local> <path>     Gain access + download a file to your PC (also fetch <path>).")
     print("  get <remote> [localFolder]     Download a file from the target (scp).")
     print("  put <local> [remoteFolder]     Upload a file to the target (scp).")
@@ -184,6 +185,7 @@ import_code("modules/recoil_intel.src")
 import_code("modules/recoil_resume.src")
 import_code("modules/recoil_exploitdb.src")
 import_code("modules/recoil_survey.src")
+import_code("modules/recoil_ded.src")
 
 
 // ---------- command loop ---------------------------------------------
@@ -235,6 +237,9 @@ while true
         print("                               change-a-record mission .exe (PoliceRecords/StudentViewer)")
         print("  launch <path> [args]         run a program on the target (also run); then change the record")
         print("                               yourself, or 'term' to do it in a shell - the edit stays manual")
+        print("  ded <pub> <dbLocal>          database-edit mission: finds the staff box on the LAN, lands a")
+        print("                               shell, opens the record viewer (Students/Police), hands off for")
+        print("                               the edit, cleans logs on exit - the record change stays yours")
         print("  fetch <pub> <local> <path>   gain access + download a file to your PC (home_dir); also")
         print("                               'fetch <path>' on the held target; reads from a computer handle too")
         print("                                (works on any held handle; no args = current dir)")
@@ -574,6 +579,25 @@ while true
         p = ""
         if tok.len >= 2 then p = line[line.indexOf(" ") + 1:].trim
         doLaunch(p)
+    else if cmd == "ded" then
+        if tok.len < 2 then
+            print("usage: ded <pub> <dbLocal>   (database-edit mission - find the staff box, open the record viewer)")
+        else
+            dpub = tok[1]
+            dlip = ""
+            if tok.len >= 3 and is_valid_ip(tok[2]) == 1 then dlip = tok[2]
+            // `ded <dbLocal>` (one IP) - resolve the public IP from a saved route.
+            if dlip == "" and is_valid_ip(dpub) == 1 then
+                rp = resolvePubFor(dpub)
+                if rp != "" then
+                    dlip = dpub
+                    dpub = rp
+                    print("<color=#888888>using route " + dpub + " -> " + dlip + " (you gave only the database IP).</color>")
+                end if
+            end if
+            doDed(dpub, dlip)
+            refreshStatus(dpub, dlip)
+        end if
     else if cmd == "fetch" then
         if tok.len == 2 then
             doFetch("", "", tok[1])
