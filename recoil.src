@@ -58,7 +58,7 @@
 //  rights, no shell/SSH needed.
 // =====================================================================
 
-RECOIL_VERSION = "2.14"
+RECOIL_VERSION = "2.15"
 
 // ---------- command-line arguments (handled BEFORE loading libs) ----------
 arg0 = ""
@@ -1482,18 +1482,192 @@ end function
 
 // best-effort removal of the files we planted on the victim
 tidyJump = function(vc, wdir)
-    names = ["rc_boot.src", "rc_boot", "metaxploit.so"]
+    names = ["rc_jump.src", "rc_jump", "rc_jump_out.txt", "metaxploit.so"]
     for n in names
         f = vc.File(wdir + "/" + n)
         if f != null then f.delete
     end for
 end function
 
-// 5hell 'fetch' mechanism: upload metaxploit.so to the victim, build+launch a
-// one-line bootstrap THERE so include_lib runs from the victim's vantage, and
-// hand the victim-anchored MetaxploitLib back via get_custom_object. Returns the
-// anchored metaxploit, or null (reporting which step failed).
-fetchVictimMeta = function(vsh, vc, wdir)
+// Build the exploit PAYLOAD source that runs ON the victim. It metaxploit.load's
+// the victim's OWN /lib (+ /usr/lib) library files - enumerated, falling back to
+// the standard service-lib names by explicit path (so it still works when the
+// folder listing is denied but individual files are loadable) - scans + overflows
+// each (skipping firewall/password vulns) for a root computer/shell/file handle,
+// reads /etc/passwd, and writes a report + the passwd to wdir/rc_jump_out.txt.
+// wdir is passed in via launch params. (This is 5hell's `db -l` done on-victim.)
+buildJumpPayload = function()
+    P = []
+    P.push("wdir = ""/home/guest""")
+    P.push("if params != null then")
+    P.push("    if params.len > 0 then wdir = params[0]")
+    P.push("end if")
+    P.push("metax = include_lib(wdir + ""/metaxploit.so"")")
+    P.push("comp = get_shell.host_computer")
+    P.push("nl = char(10)")
+    P.push("lip = comp.local_ip")
+    P.push("out = ""RCJUMP""")
+    P.push("out = out + nl + ""local_ip="" + lip")
+    P.push("if metax == null then")
+    P.push("    out = out + nl + ""metax=NULL""")
+    P.push("end if")
+    P.push("passwd = """"")
+    P.push("budget = 12")
+    P.push("rcClimb = function(node)")
+    P.push("    cur = node")
+    P.push("    g = 0")
+    P.push("    while g < 60")
+    P.push("        if not (cur isa map) then return null")
+    P.push("        if not cur.hasIndex(""path"") then return null")
+    P.push("        if cur.path == ""/"" then return cur")
+    P.push("        if not cur.hasIndex(""parent"") then return null")
+    P.push("        nxt = cur.parent")
+    P.push("        if nxt == null then return cur")
+    P.push("        cur = nxt")
+    P.push("        g = g + 1")
+    P.push("    end while")
+    P.push("    return cur")
+    P.push("end function")
+    P.push("rcChild = function(folder, want)")
+    P.push("    if folder == null then return null")
+    P.push("    if not (folder isa map) then return null")
+    P.push("    kids = []")
+    P.push("    if folder.hasIndex(""get_folders"") then")
+    P.push("        a = folder.get_folders")
+    P.push("        if a isa list then kids = kids + a")
+    P.push("    end if")
+    P.push("    if folder.hasIndex(""get_files"") then")
+    P.push("        b = folder.get_files")
+    P.push("        if b isa list then kids = kids + b")
+    P.push("    end if")
+    P.push("    for k in kids")
+    P.push("        if k isa map then")
+    P.push("            if k.hasIndex(""name"") then")
+    P.push("                if k.name == want then return k")
+    P.push("            end if")
+    P.push("        end if")
+    P.push("    end for")
+    P.push("    return null")
+    P.push("end function")
+    P.push("rcPasswdFile = function(fh)")
+    P.push("    r = rcClimb(fh)")
+    P.push("    if r == null then return """"")
+    P.push("    e = rcChild(r, ""etc"")")
+    P.push("    if e == null then return """"")
+    P.push("    p = rcChild(e, ""passwd"")")
+    P.push("    if p == null then return """"")
+    P.push("    if not (p isa map) then return """"")
+    P.push("    if not p.hasIndex(""has_permission"") then return """"")
+    P.push("    if p.has_permission(""r"") != 1 then return """"")
+    P.push("    c = p.get_content")
+    P.push("    if c == null then return """"")
+    P.push("    return c")
+    P.push("end function")
+    P.push("cands = []")
+    P.push("dirs = [""/lib"", ""/usr/lib"", ""/usr/local/lib""]")
+    P.push("for d in dirs")
+    P.push("    df = comp.File(d)")
+    P.push("    if df == null then")
+    P.push("        out = out + nl + d + "" null""")
+    P.push("        continue")
+    P.push("    end if")
+    P.push("    rp = 0")
+    P.push("    if df.has_permission(""r"") == 1 then rp = 1")
+    P.push("    gf = df.get_files")
+    P.push("    cnt = -1")
+    P.push("    names = """"")
+    P.push("    if gf isa list then")
+    P.push("        cnt = gf.len")
+    P.push("        for f in gf")
+    P.push("            if f isa map then")
+    P.push("                if f.hasIndex(""name"") then")
+    P.push("                    if f.name.len > 3 then")
+    P.push("                        if f.name[f.name.len - 3 :] == "".so"" then")
+    P.push("                            cands.push(f.path)")
+    P.push("                            names = names + f.name + "" """)
+    P.push("                        end if")
+    P.push("                    end if")
+    P.push("                end if")
+    P.push("            end if")
+    P.push("        end for")
+    P.push("    end if")
+    P.push("    out = out + nl + d + "" r="" + rp + "" files="" + cnt + "" so=["" + names + ""]""")
+    P.push("end for")
+    P.push("stdnames = [""libssh.so"", ""libftp.so"", ""libhttp.so"", ""libsql.so"", ""libsmtp.so"", ""libcam.so"", ""libmail.so"", ""libdns.so"", ""libntp.so"", ""libpop3.so"", ""libirc.so"", ""libchat.so"", ""libvnc.so"", ""libsmb.so"", ""libtelnet.so"", ""libproxy.so"", ""libssl.so"", ""libwhois.so"", ""librsync.so"", ""kernel_module.so"", ""kernel_router.so""]")
+    P.push("for d in dirs")
+    P.push("    for nm in stdnames")
+    P.push("        p = d + ""/"" + nm")
+    P.push("        dup = false")
+    P.push("        for c in cands")
+    P.push("            if c == p then dup = true")
+    P.push("        end for")
+    P.push("        if not dup then cands.push(p)")
+    P.push("    end for")
+    P.push("end for")
+    P.push("if metax != null then")
+    P.push("    for libp in cands")
+    P.push("        if passwd != """" then break")
+    P.push("        if budget <= 0 then break")
+    P.push("        mlib = metax.load(libp)")
+    P.push("        if mlib == null then continue")
+    P.push("        addrs = metax.scan(mlib)")
+    P.push("        na = 0")
+    P.push("        if addrs isa list then na = addrs.len")
+    P.push("        out = out + nl + ""LOADED "" + libp + "" vulns="" + na")
+    P.push("        if not (addrs isa list) then continue")
+    P.push("        for a in addrs")
+    P.push("            if passwd != """" then break")
+    P.push("            if budget <= 0 then break")
+    P.push("            sa = metax.scan_address(mlib, a)")
+    P.push("            if sa == null then continue")
+    P.push("            for seg in sa.split(""Unsafe check: "")")
+    P.push("                if passwd != """" then break")
+    P.push("                if budget <= 0 then break")
+    P.push("                if seg.indexOf(""<b>"") == null then continue")
+    P.push("                if seg.indexOf(""</b>"") == null then continue")
+    P.push("                z = seg[seg.indexOf(""<b>"") + 3 : seg.indexOf(""</b>"")]")
+    P.push("                if z == """" then continue")
+    P.push("                if seg.indexOf(""*"") != null then continue")
+    P.push("                low = seg.lower")
+    P.push("                if low.indexOf(""firewall"") != null then continue")
+    P.push("                if low.indexOf(""password"") != null then continue")
+    P.push("                r = mlib.overflow(a, z)")
+    P.push("                budget = budget - 1")
+    P.push("                t = typeof(r)")
+    P.push("                if t == ""computer"" or t == ""shell"" then")
+    P.push("                    c2 = r")
+    P.push("                    if t == ""shell"" then c2 = r.host_computer")
+    P.push("                    pf = c2.File(""/etc/passwd"")")
+    P.push("                    if pf != null then")
+    P.push("                        if not pf.is_binary then")
+    P.push("                            if pf.has_permission(""r"") == 1 then")
+    P.push("                                passwd = pf.get_content")
+    P.push("                                out = out + nl + ""ROOT("" + t + "") via "" + libp + "" :: "" + z")
+    P.push("                            end if")
+    P.push("                        end if")
+    P.push("                    end if")
+    P.push("                else if t == ""file"" then")
+    P.push("                    cc = rcPasswdFile(r)")
+    P.push("                    if cc != """" then")
+    P.push("                        passwd = cc")
+    P.push("                        out = out + nl + ""ROOT(file) via "" + libp + "" :: "" + z")
+    P.push("                    end if")
+    P.push("                end if")
+    P.push("            end for")
+    P.push("        end for")
+    P.push("    end for")
+    P.push("end if")
+    P.push("out = out + nl + ""PASSWD_BEGIN"" + nl + passwd + nl + ""PASSWD_END""")
+    P.push("comp.touch(wdir, ""rc_jump_out.txt"")")
+    P.push("of = comp.File(wdir + ""/rc_jump_out.txt"")")
+    P.push("if of != null then of.set_content(out)")
+    return P.join(char(10))
+end function
+
+// Upload metaxploit.so + the exploit payload to the victim, build+launch the
+// payload THERE (passing wdir as a param), and read back its report file.
+// Returns the report string, or null (reporting which step failed).
+runVictimPayload = function(vsh, vc, wdir)
     localComp = get_shell.host_computer
     mxPath = "/lib/metaxploit.so"
     mx = localComp.File(mxPath)
@@ -1505,92 +1679,88 @@ fetchVictimMeta = function(vsh, vc, wdir)
         print("  <color=#FF5555>can't find our own metaxploit.so to upload (looked in /lib and next to recoil).</color>")
         return null
     end if
-    mx.chmod("o+rwx")   // make it world-readable so the victim's guest can include it
+    mx.chmod("o+rwx")   // world-readable so the victim's guest can include it
     print("  <color=#888888>uploading metaxploit.so to " + wdir + " on the victim ...</color>")
     sres = get_shell.scp(mxPath, wdir, vsh)
     print("  scp metaxploit.so -> " + jumpResStr(sres))
-    // write the one-line bootstrap directly on the victim
-    boot = "get_custom_object.fetched = include_lib(" + char(34) + wdir + "/metaxploit.so" + char(34) + ")"
-    vc.touch(wdir, "rc_boot.src")
-    bf = vc.File(wdir + "/rc_boot.src")
-    if bf == null then
-        print("  <color=#FF5555>couldn't write the bootstrap on the victim (" + wdir + " not writable?).</color>")
+    // write the exploit payload directly on the victim
+    vc.touch(wdir, "rc_jump.src")
+    pf = vc.File(wdir + "/rc_jump.src")
+    if pf == null then
+        print("  <color=#FF5555>couldn't write the payload on the victim (" + wdir + " not writable?).</color>")
         return null
     end if
-    bf.set_content(boot)
-    if get_custom_object.hasIndex("fetched") then get_custom_object.remove("fetched")
-    bres = vsh.build(wdir + "/rc_boot.src", wdir)
+    payloadSrc = buildJumpPayload
+    pf.set_content(payloadSrc)
+    bres = vsh.build(wdir + "/rc_jump.src", wdir)
     print("  build on victim -> " + jumpResStr(bres))
-    lres = vsh.launch(wdir + "/rc_boot")
+    lres = vsh.launch(wdir + "/rc_jump", wdir)
     print("  launch on victim -> " + jumpResStr(lres))
     wait(1)
-    if not get_custom_object.hasIndex("fetched") then
-        print("  <color=#FFAA00>the victim-anchored metaxploit didn't come back - the build/launch line above shows where it stopped.</color>")
+    rf = vc.File(wdir + "/rc_jump_out.txt")
+    if rf == null then
+        print("  <color=#FFAA00>no report file - the payload didn't run. The build/launch line above shows where it stopped.</color>")
         return null
     end if
-    mx2 = get_custom_object.fetched
-    if typeof(mx2) != "MetaxploitLib" then
-        print("  <color=#FFAA00>fetched object is " + typeof(mx2) + ", not a MetaxploitLib - can't exploit.</color>")
-        return null
-    end if
-    print("  <color=#55FF55>metaxploit is now anchored on the victim.</color>")
-    return mx2
+    content = rf.get_content
+    if content == null then content = ""
+    return content
 end function
 
-// Using the victim-anchored metaxploit, sweep the victim's OWN local services
-// (from inside, past the firewall) for a root overflow that reads /etc/passwd.
-localRoot = function(mx2, localIp)
-    res = {}
-    res.passwd = ""
-    res.log = []
-    ports = [0, 22, 21, 23, 25, 80, 110, 143, 443, 1542, 3306, 8080, 8081, 1900]
-    budget = OVERFLOW_BUDGET
-    for p in ports
-        if res.passwd != "" then break
-        ns = mx2.net_use(localIp, p)
-        if ns == null then continue
-        mlib = ns.dump_lib
-        if mlib == null then continue
-        res.log.push("svc " + p + " -> " + mlib.lib_name)
-        addrs = mx2.scan(mlib)
-        if addrs == null then continue
-        for a in addrs
-            if res.passwd != "" then break
-            if budget <= 0 then break
-            sa = mx2.scan_address(mlib, a)
-            if sa == null then continue
-            for seg in sa.split("Unsafe check: ")
-                if res.passwd != "" then break
-                if budget <= 0 then break
-                if seg.indexOf("<b>") == null then continue
-                if seg.indexOf("</b>") == null then continue
-                z = seg[seg.indexOf("<b>") + 3 : seg.indexOf("</b>")]
-                if z == "" then continue
-                if seg.indexOf("*") != null then continue
-                low = seg.lower
-                if low.indexOf("firewall") != null then continue
-                if low.indexOf("password") != null then continue
-                r = mlib.overflow(a, z)
-                budget = budget - 1
-                t = typeof(r)
-                c2 = null
-                if t == "computer" then c2 = r
-                if t == "shell" then c2 = r.host_computer
-                if c2 != null then
-                    pf = c2.File("/etc/passwd")
-                    if pf != null then
-                        if not pf.is_binary then
-                            if pf.has_permission("r") == 1 then
-                                res.passwd = pf.get_content
-                                res.log.push("ROOT via port " + p + " zone " + z)
-                            end if
-                        end if
-                    end if
-                end if
-            end for
-        end for
+// Parse the victim payload's report: show the diagnostics, and if it recovered a
+// passwd, decipher + offer the reply (VERIFIED - read on the victim itself).
+doJumpResult = function(content, localIp, pubIp, wantUser)
+    passwd = ""
+    diag = content
+    ps = content.indexOf("PASSWD_BEGIN")
+    if ps != null then
+        diag = content[:ps]
+        rest = content[ps + 12:]
+        pe = rest.indexOf("PASSWD_END")
+        if pe != null then passwd = rest[:pe]
+    end if
+    passwd = passwd.trim
+    print("  <color=#888888>--- victim report ---</color>")
+    for dl in diag.split(char(10))
+        if dl.trim != "" then print("  <color=#888888>" + dl + "</color>")
     end for
-    return res
+    if passwd == "" then
+        print("  <color=#FFAA00>No local library gave a passwd-reading root overflow. The report above shows /lib readability + what loaded; send it over.</color>")
+        if diag.indexOf("/lib r=0") != null then
+            print("  <color=#FFAA00>NOTE: the victim's guest can't read /lib (r=0) - that's the likely blocker for the local-lib route. We may need a less-restricted local user or another escalation path.</color>")
+        end if
+        return false
+    end if
+    entries = parsePasswd(passwd)
+    creds = []
+    reply = ""
+    for e in entries
+        pw = ""
+        if crypto != null then pw = crypto.decipher(e.hash)
+        if pw == null then pw = ""
+        creds.push({"user": e.user, "pass": pw})
+    end for
+    if wantUser != "" then
+        for c in creds
+            if c.user == wantUser and c.pass != "" then reply = c.user + " " + c.pass
+        end for
+    end if
+    if reply == "" and wantUser == "" then
+        for c in creds
+            if reply == "" and c.pass != "" then reply = c.user + " " + c.pass
+        end for
+    end if
+    print("  <color=#55FF55>ROOTED the victim locally - read " + creds.len + " credential(s) from its own /etc/passwd.</color>")
+    if reply != "" then
+        tag = "any-user mission"
+        if wantUser != "" then tag = "mission user '" + wantUser + "'"
+        print("  <color=#55FF55>reply (" + tag + ", VERIFIED on the victim): " + reply + "</color>")
+    else if wantUser != "" then
+        print("  <color=#FFAA00>mission user '" + wantUser + "' not found or not deciphered - check the window list.</color>")
+    end if
+    upsertRoute(pubIp, localIp, "jump local-root", creds, "needs_clean", {"type": "creds", "wantUser": wantUser})
+    showCredsWindow(localIp, creds, reply, wantUser)
+    return true
 end function
 
 doJump = function(pubIp, localIp, wantUser)
@@ -1668,65 +1838,20 @@ doJump = function(pubIp, localIp, wantUser)
     else
         print("  <color=#55FF55>writable folder on victim: " + wdir + "</color> (upload target for the exploit payload).")
     end if
-    // 5) EXPLOIT (5hell 'fetch'): anchor metaxploit on the victim, then exploit
-    //    its OWN local services from inside (past the firewall) for root.
+    // 5) EXPLOIT: upload metaxploit + payload, run the payload ON the victim to
+    //    metaxploit.load its OWN /lib libraries for root, read /etc/passwd.
     if wdir == "" then
-        print("  <color=#FFAA00>no writable folder - can't upload metaxploit, so the jump can't run here.</color>")
+        print("  <color=#FFAA00>no writable folder - can't upload the payload, so the jump can't run here.</color>")
         return
     end if
-    mx2 = fetchVictimMeta(vsh, vc, wdir)
-    if mx2 == null then
+    content = runVictimPayload(vsh, vc, wdir)
+    if content == null then
         tidyJump(vc, wdir)
         return
     end if
-    print("  <color=#888888>scanning the victim's own local services for a root overflow ...</color>")
-    rr = localRoot(mx2, localIp)
-    print("  <color=#888888>--- local service scan ---</color>")
-    if rr.log.len == 0 then
-        print("  <color=#888888>(no local services responded)</color>")
-    else
-        for dl in rr.log
-            print("  <color=#888888>" + dl + "</color>")
-        end for
-    end if
-    if rr.passwd == "" then
-        print("  <color=#FFAA00>No local service gave a passwd-reading root overflow. The svc lines above are the victim's local attack surface - send them and we'll target them.</color>")
-        tidyJump(vc, wdir)
-        return
-    end if
-    // decipher + offer. VERIFIED by construction: we read the victim's OWN
-    // /etc/passwd from inside the victim (net_use against its own local_ip).
-    entries = parsePasswd(rr.passwd)
-    creds = []
-    reply = ""
-    for e in entries
-        pw = ""
-        if crypto != null then pw = crypto.decipher(e.hash)
-        if pw == null then pw = ""
-        creds.push({"user": e.user, "pass": pw})
-    end for
-    if wantUser != "" then
-        for c in creds
-            if c.user == wantUser and c.pass != "" then reply = c.user + " " + c.pass
-        end for
-    end if
-    if reply == "" and wantUser == "" then
-        for c in creds
-            if reply == "" and c.pass != "" then reply = c.user + " " + c.pass
-        end for
-    end if
-    print("  <color=#55FF55>ROOTED the victim locally - read " + creds.len + " credential(s) from its own /etc/passwd.</color>")
-    if reply != "" then
-        tag = "any-user mission"
-        if wantUser != "" then tag = "mission user '" + wantUser + "'"
-        print("  <color=#55FF55>reply (" + tag + ", VERIFIED on the victim): " + reply + "</color>")
-    else if wantUser != "" then
-        print("  <color=#FFAA00>mission user '" + wantUser + "' not found or not deciphered - check the window list.</color>")
-    end if
-    upsertRoute(pubIp, localIp, "jump local-root", creds, "needs_clean", {"type": "creds", "wantUser": wantUser})
+    ok = doJumpResult(content, localIp, pubIp, wantUser)
     tidyJump(vc, wdir)
-    showCredsWindow(localIp, creds, reply, wantUser)
-    print("  <color=#55FF55>done - local root via the jump; " + creds.len + " credential(s) recovered.</color>")
+    if ok then print("  <color=#55FF55>done - local root via the jump.</color>")
 end function
 
 // ---------- command loop ---------------------------------------------
@@ -1759,7 +1884,7 @@ while true
         print("  pivot <pubIp> <localIp> [user]  root the VICTIM from a foothold root")
         print("                                shell (when creds only got root on the foothold)")
         print("  jump <pubIp> <localIp> [user]  escalate to root ON the victim (upload")
-        print("                                metaxploit, exploit its local services - no password)")
+        print("                                metaxploit, exploit its own local libs - no password)")
         print("  routes [clear]                list saved routes (remembered across")
         print("                                runs); 'routes clear yes' empties them")
         print("  creds #N / clean #N / root #N recall saved route N from 'routes'")
