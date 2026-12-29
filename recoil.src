@@ -58,7 +58,7 @@
 //  rights, no shell/SSH needed.
 // =====================================================================
 
-RECOIL_VERSION = "2.12"
+RECOIL_VERSION = "2.13"
 
 // ---------- command-line arguments (handled BEFORE loading libs) ----------
 arg0 = ""
@@ -1449,6 +1449,104 @@ doPivot = function(pubIp, localIp, wantUser)
     print("  <color=#55FF55>done - rooted the victim and read " + creds.len + " credential(s).</color>")
 end function
 
+// ---------- victim-side LOCAL root escalation (jump) -----------------
+// For the hardest case: we hold only a LIMITED shell on the verified victim,
+// no root password, and no root-granting overflow among its services from
+// outside. The route (5hell's approach - NOT a rootkit, NOT a reverse shell):
+// run metaxploit from the victim's OWN side and exploit its LOCAL library files
+// (/lib/*.so) - a "liber"-style local overflow - for a root handle, no password
+// needed. That means running an exploit payload ON the victim (scp metaxploit +
+// payload, build, launch, read the result back). This v1 is a RECON PROBE: it
+// confirms the primitives (shell on victim, can we read /lib, is metaxploit
+// there, is there a writable folder to upload to) and reports each, so the next
+// build wires the actual upload+build+launch+exploit with real paths. Fires no
+// extra overflows when a shell is already held (reuses it).
+soName = function(f)
+    if f == null then return ""
+    if not (f isa map) then return ""
+    if not f.hasIndex("name") then return ""
+    return f.name
+end function
+
+doJump = function(pubIp, localIp, wantUser)
+    tgt = localIp
+    if tgt == "" then tgt = pubIp
+    print("<color=#55FFFF>ReCoil jump @ " + tgt + "</color>  (local root escalation on the victim)")
+    // 1) a SHELL on the victim to run the local exploit from.
+    vsh = null
+    if lastShell != null then
+        hc = lastShell.host_computer
+        if hc != null and hc.local_ip == localIp then
+            vsh = lastShell
+            print("  <color=#55FF55>reusing the shell creds already holds on the victim (no re-exploit).</color>")
+        end if
+    end if
+    if vsh == null then
+        print("  landing a shell on the victim ...")
+        vsh = getVictimShell(pubIp, localIp)
+    end if
+    if vsh == null then
+        print("  <color=#FFAA00>Couldn't get a SHELL on the victim - the local-exploit jump needs a shell to run from.</color>")
+        print("  <color=#888888>Run 'creds " + pubIp + " " + localIp + "' first; if it only ever lands a computer here, no shell-returning vuln exists and we'd need another route.</color>")
+        return
+    end if
+    vc = vsh.host_computer
+    if vc == null then
+        print("  <color=#FF5555>shell has no host_computer - can't proceed.</color>")
+        return
+    end if
+    print("  <color=#55FF55>shell on " + vc.local_ip + " (host " + vc.get_name + ").</color>")
+    // 2) the victim's LOCAL attack surface: its /lib libraries.
+    libf = vc.File("/lib")
+    if libf == null then
+        print("  <color=#FFAA00>can't read /lib on the victim (no permission?) - local-lib exploit needs to read them.</color>")
+    else
+        sos = []
+        gfs = libf.get_files
+        if gfs isa list then
+            for f in gfs
+                nm = soName(f)
+                if nm.len > 3 and nm[nm.len - 3:] == ".so" then sos.push(nm)
+            end for
+        end if
+        shownLibs = sos
+        if sos.len > 8 then shownLibs = sos[:8]
+        print("  <color=#55FF55>victim /lib has " + sos.len + " .so libraries</color> (local attack surface): " + shownLibs.join(", "))
+    end if
+    // 3) is metaxploit.so already on the victim? (else we'd upload ours)
+    vm = vc.File("/lib/metaxploit.so")
+    if vm != null then
+        print("  <color=#55FF55>metaxploit.so IS on the victim</color> - can exploit locally without uploading one.")
+    else
+        print("  <color=#FFAA00>metaxploit.so is NOT on the victim</color> - the exploit step will scp ours there first.")
+    end if
+    // 4) somewhere writable to upload the payload to.
+    wdir = ""
+    cands = ["/tmp", "/home/guest", "/root"]
+    homef = vc.File("/home")
+    if homef != null and homef.get_folders isa list then
+        for d in homef.get_folders
+            if d isa map and d.hasIndex("path") then cands.push(d.path)
+        end for
+    end if
+    for cp in cands
+        cf = vc.File(cp)
+        if cf == null then continue
+        if not cf.is_folder then continue
+        if cf.has_permission("w") == 1 then
+            wdir = cp
+            break
+        end if
+    end for
+    if wdir == "" then
+        print("  <color=#FFAA00>no writable folder found (checked /tmp, /home/*, /root) - need one to upload the payload.</color>")
+    else
+        print("  <color=#55FF55>writable folder on victim: " + wdir + "</color> (upload target for the exploit payload).")
+    end if
+    // 5) summary - what the exploit step needs, now known from this run.
+    print("  <color=#888888>recon done. Next build runs the local exploit here: upload metaxploit + payload to that folder, build+launch it on the victim, overflow a /lib lib for root, read /etc/passwd, offer the reply. Send me this output.</color>")
+end function
+
 // ---------- command loop ---------------------------------------------
 print("<color=#55FFFF>ReCoil v" + RECOIL_VERSION + "</color> - integrated hack tool. Type 'help' for commands, 'exit' to quit.")
 
@@ -1478,6 +1576,8 @@ while true
         print("                                (needs creds first; probe - reports each step)")
         print("  pivot <pubIp> <localIp> [user]  root the VICTIM from a foothold root")
         print("                                shell (when creds only got root on the foothold)")
+        print("  jump <pubIp> <localIp> [user]  escalate to root ON the victim via its")
+        print("                                own local libs (recon probe - no password needed)")
         print("  routes [clear]                list saved routes (remembered across")
         print("                                runs); 'routes clear yes' empties them")
         print("  creds #N / clean #N / root #N recall saved route N from 'routes'")
@@ -1616,6 +1716,34 @@ while true
                     end if
                 end if
                 doPivot(ppub, plip, pwu)
+            end if
+        end if
+    else if cmd == "jump" then
+        if tok.len < 2 then
+            print("usage: jump <pubIp> <localIp> [user]   (or jump #N from 'routes')")
+        else
+            ridx = asRouteIndex(tok[1])
+            if ridx > 0 then
+                r = routeByIndex(ridx)
+                if r == null then
+                    print("<color=#FF5555>no route #" + ridx + " - type 'routes' to see them.</color>")
+                else
+                    print("<color=#888888>route #" + ridx + ": " + r.pub + " -> " + r.local + "</color>")
+                    doJump(r.pub, r.local, r.wantUser)
+                end if
+            else
+                jpub = tok[1]
+                jlip = ""
+                jwu = ""
+                if tok.len >= 3 then
+                    if is_valid_ip(tok[2]) == 1 then
+                        jlip = tok[2]
+                        if tok.len >= 4 then jwu = tok[3]
+                    else
+                        jwu = tok[2]
+                    end if
+                end if
+                doJump(jpub, jlip, jwu)
             end if
         end if
     else if cmd == "routes" then
