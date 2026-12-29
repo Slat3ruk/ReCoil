@@ -36,6 +36,15 @@ handleScore = function(acc, readsPasswd)
     return handleKindRank(acc) * 10 + r
 end function
 
+// Rank a resolvePriv string by write power (for picking the handle most likely to
+// be able to overwrite a root-protected file like /var/system.log).
+privRank = function(p)
+    if p == "root" then return 3
+    if p == "user" then return 2
+    if p == "guest" then return 1
+    return 0
+end function
+
 // ---------- route / status header (5hell / Hex "where are we" line) --
 // Pure DISPLAY of the access ReCoil already holds - no exploitation. Shows,
 // above every prompt: the current route (public IP -> the machine we hold),

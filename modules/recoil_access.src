@@ -243,10 +243,23 @@ getAccess = function(pubIp, localIp)
     if router == null then return {"ok": 0, "msg": "No route to " + pubIp + "."}
     ports = used_ports(router)
     cands = []        // {num, lanip}
+    globals.credPorts = []   // scan-style rows for the forwarded ports (for intel)
     if ports != null and typeof(ports) == "list" then
         for p in ports
             if p.is_closed then continue
-            cands.push({"num": port_number(p), "lanip": p.get_lan_ip})
+            num = port_number(p)
+            lanip = p.get_lan_ip
+            cands.push({"num": num, "lanip": lanip})
+            // capture a scan-style row (service/version if the router will report it)
+            svc = "forwarded"
+            ver = ""
+            info = port_info(router, p)
+            if info != null and typeof(info) == "string" then
+                parts = splitFirst(info)
+                svc = parts[0]
+                ver = parts[1]
+            end if
+            globals.credPorts.push({"num": num, "service": svc, "version": ver, "closed": false, "lanip": lanip})
         end for
     end if
 
