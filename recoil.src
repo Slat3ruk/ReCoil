@@ -58,7 +58,7 @@
 //  rights, no shell/SSH needed.
 // =====================================================================
 
-RECOIL_VERSION = "2.7"
+RECOIL_VERSION = "2.8"
 
 // ---------- command-line arguments (handled BEFORE loading libs) ----------
 arg0 = ""
@@ -465,22 +465,44 @@ end function
 // handle is a full filesystem handle: climb to root via .parent, then descend
 // the path. Lets us read /etc/passwd and wipe /var/system.log with that handle's
 // rights (often root) - no shell or SSH needed. (Hex's resolveFile, confirmed.)
+// DEFENSIVE: a file result we can't walk (e.g. a guest handle whose folder
+// listing isn't a clean pair of lists) must NEVER crash the run - every access
+// is guarded and anything unexpected returns null (= "not usable"), so the
+// caller just moves on to the next vuln.
 fileResolve = function(fileHandle, path)
     if fileHandle == null then return null
+    if not (fileHandle isa map) then return null
+    if not fileHandle.hasIndex("path") then return null
     root = fileHandle
     guard = 0
     while root.path != "/"
+        if not root.hasIndex("parent") then return null
         root = root.parent
         if root == null then return null
+        if not (root isa map) then return null
+        if not root.hasIndex("path") then return null
         guard = guard + 1
         if guard > 64 then return null
     end while
     current = root
     for segment in path.split("/")
         if segment == "" or segment == "." then continue
+        if not current.hasIndex("is_folder") then return null
         if not current.is_folder then return null
+        kids = []
+        if current.hasIndex("get_folders") then
+            gf = current.get_folders
+            if gf isa list then kids = kids + gf
+        end if
+        if current.hasIndex("get_files") then
+            gfi = current.get_files
+            if gfi isa list then kids = kids + gfi
+        end if
         found = null
-        for f in current.get_folders + current.get_files
+        for f in kids
+            if f == null then continue
+            if not (f isa map) then continue
+            if not f.hasIndex("name") then continue
             if f.name == segment then
                 found = f
                 break
@@ -496,7 +518,9 @@ end function
 canReadPasswdFile = function(fileHandle)
     pf = fileResolve(fileHandle, "/etc/passwd")
     if pf == null then return false
-    if pf.is_binary then return false
+    if not (pf isa map) then return false
+    if pf.hasIndex("is_binary") and pf.is_binary then return false
+    if not pf.hasIndex("has_permission") then return false
     if pf.has_permission("r") != 1 then return false
     return true
 end function
@@ -933,31 +957,44 @@ end function
 
 // ---------- log cleaner ----------------------------------------------
 LOG_PATH = "/var/system.log"
+LOG_FOLDER = "/var"
+LOG_NAME = "system.log"
 
 // Show, then empty, /var/system.log on one computer; verify by re-reading so
 // "cleaned" is only printed when the log is actually empty afterwards.
 // Returns a log-state string for the route record: "empty" | "unreadable" |
 // "needs_clean" (no write access) | "cleaned".
+// Find a readable TEXT file on the target to overwrite the (binary) log with.
+cleanSource = function(acc)
+    for p in ["/etc/passwd", "/etc/hostname", "/etc/ssl/mail.txt", "/etc/fstab"]
+        f = accFile(acc, p)
+        if f == null then continue
+        if f.is_binary == 1 then continue
+        if f.has_permission("r") != 1 then continue
+        return f
+    end for
+    return null
+end function
+
 cleanMachine = function(acc, label)
     lf = accFile(acc, LOG_PATH)
     if lf == null then
         print("  " + label + ": no " + LOG_PATH + " (nothing to clean).")
         return "empty"
     end if
-    // Show what's there first, so one run reveals what a bounce leaves behind.
-    // Tell an empty log apart from one we simply can't read.
-    readable = (not lf.is_binary) and (lf.has_permission("r") == 1)
+    // /var/system.log is a BINARY file in-game, so set_content("") can't empty
+    // it ("can't open ... Binary file."). Tell binary / unreadable / text apart.
+    isBin = (lf.is_binary == 1)
+    canRead = (not isBin) and (lf.has_permission("r") == 1)
     wasEmpty = false
-    if not readable then
-        reason = "no read access"
-        if lf.is_binary then reason = "binary/unreadable"
-        print("  <color=#55FFFF>" + label + "</color>  " + LOG_PATH + "  <color=#FFAA00>(can't read it - " + reason + "; needs root to read)</color>")
-    else
+    if isBin then
+        print("  <color=#55FFFF>" + label + "</color>  " + LOG_PATH + "  <color=#FFAA00>(binary log - can't display; will overwrite)</color>")
+    else if canRead then
         before = lf.get_content
         if before == null then before = ""
+        if before == "" then wasEmpty = true
         nLines = 0
         if before != "" then nLines = before.split(char(10)).len
-        if before == "" then wasEmpty = true
         print("  <color=#55FFFF>" + label + "</color>  " + LOG_PATH + "  (" + nLines + " line(s))")
         if before == "" then
             print("    <color=#55FF55>(log is empty - nothing logged here)</color>")
@@ -966,34 +1003,66 @@ cleanMachine = function(acc, label)
             if shown.len > 1000 then shown = shown[:1000] + " ...[truncated]"
             print(shown)
         end if
-    end if
-    // Empty it (overwrite - more reliable than delete; protected files refuse delete).
-    if not lf.has_permission("w") then
-        print("  <color=#FFAA00>  can't clean " + label + " - no write access to the log (needs root).</color>")
-        if readable and wasEmpty then return "empty"
-        if not readable then return "unreadable"
-        return "needs_clean"
-    end if
-    res = lf.set_content("")
-    if typeof(res) == "string" and res.len > 0 then   // non-empty string = error
-        print("  <color=#FF5555>  clean failed on " + label + ": " + res + "</color>")
-        return "needs_clean"
-    end if
-    // Verify by re-reading.
-    lf2 = accFile(acc, LOG_PATH)
-    after = ""
-    if lf2 != null then
-        after = lf2.get_content
-        if after == null then after = ""
-    end if
-    if after == "" then
-        print("  <color=#55FF55>  cleaned " + label + " - log is now empty.</color>")
     else
-        aLines = after.split(char(10)).len
-        print("  <color=#FFAA00>  emptied " + label + ", but the log already shows " + aLines + " new line(s) (likely this very action):</color>")
-        sh = after
-        if sh.len > 400 then sh = sh[:400] + " ...[truncated]"
-        print(sh)
+        print("  <color=#55FFFF>" + label + "</color>  " + LOG_PATH + "  <color=#FFAA00>(can't read it - no read access; needs root to read)</color>")
+    end if
+    if canRead and wasEmpty then return "empty"
+    // Need write permission (a non-root user sometimes has it - e.g. Balc did).
+    if lf.has_permission("w") != 1 then
+        print("  <color=#FFAA00>  can't clean " + label + " - no write access to the log (needs root).</color>")
+        if isBin or not canRead then return "unreadable"
+        return "needs_clean"
+    end if
+    // TEXT log: just empty it. BINARY log: overwrite by copying a readable file
+    // over it (Hex's binary-safe method), which turns it into a text file, then
+    // empty that.
+    ok = false
+    if not isBin then
+        res = lf.set_content("")
+        if typeof(res) == "string" and res.len > 0 then
+            print("  <color=#888888>  set_content couldn't empty it (" + res + ") - overwriting instead...</color>")
+        else
+            ok = true
+        end if
+    end if
+    if not ok then
+        src = cleanSource(acc)
+        if src == null then
+            print("  <color=#FF5555>  no readable file to overwrite the binary log with - needs root.</color>")
+            return "needs_clean"
+        end if
+        print("  <color=#888888>  overwriting the binary log with " + src.path + " ...</color>")
+        cres = src.copy(LOG_FOLDER, LOG_NAME)
+        if typeof(cres) == "string" and cres.len > 0 then
+            print("  <color=#FF5555>  copy-over failed: " + cres + " (the log may be protected - needs root).</color>")
+            return "needs_clean"
+        end if
+        lf3 = accFile(acc, LOG_PATH)
+        if lf3 == null then
+            print("  <color=#55FF55>  cleaned " + label + " - log replaced.</color>")
+            return "cleaned"
+        end if
+        if lf3.is_binary == 1 then
+            print("  <color=#FFAA00>  overwrite didn't take - log is still binary (needs root).</color>")
+            return "needs_clean"
+        end if
+        lf3.set_content("")   // now a text file - empty it
+    end if
+    // Verify.
+    lf4 = accFile(acc, LOG_PATH)
+    after = ""
+    stillBin = false
+    if lf4 != null then
+        if lf4.is_binary == 1 then stillBin = true
+        if lf4.get_content != null then after = lf4.get_content
+    end if
+    if (not stillBin) and after == "" then
+        print("  <color=#55FF55>  cleaned " + label + " - log is now empty.</color>")
+    else if not stillBin then
+        print("  <color=#55FF55>  cleaned " + label + " - original log overwritten (now a harmless text file).</color>")
+    else
+        print("  <color=#FFAA00>  overwrite reported ok but the log still reads binary - treating as needs root.</color>")
+        return "needs_clean"
     end if
     return "cleaned"
 end function
