@@ -83,17 +83,149 @@ rootPasswordFor = function(pubIp, localIp)
     return ""
 end function
 
+// ---------- SHARED credentialed-login shell lever (v2.59) --------------
+// An overflow is NOT the only way to a shell: a legit SSH/FTP login with a
+// password we can recover ALSO returns one, originated from the PLAYER'S OWN
+// get_shell against the box's forwarded port - no overflow, no foothold shell
+// needed. PROVEN in-game 2026-12-29 (ded on a shell-less-foothold box). Shared
+// by ded / root / term so all three behave the same.
+
+// Read + decipher the logins from a readable handle (root first).
+loginsFromHandle = function(acc)
+    out = []
+    if crypto == null then return out
+    if acc == null then return out
+    pf = accFile(acc, "/etc/passwd")
+    if pf == null then return out
+    content = pf.get_content
+    if content == null or typeof(content) != "string" then return out
+    roots = []
+    others = []
+    for e in parsePasswd(content)
+        pw = crypto.decipher(e.hash)
+        if typeof(pw) != "string" or pw == "" then continue
+        entry = {"user": e.user, "pass": pw}
+        if e.user == "root" then
+            roots.push(entry)
+        else
+            others.push(entry)
+        end if
+    end for
+    for r in roots
+        out.push(r)
+    end for
+    for o in others
+        out.push(o)
+    end for
+    return out
+end function
+
+// Logins saved on the route (root first).
+loginsFromRoute = function(pubIp, boxIp)
+    out = []
+    roots = []
+    others = []
+    for r in loadRoutes()
+        if r.pub == pubIp and r.local == boxIp then
+            for c in r.logins
+                if c.pass == "" then continue
+                if c.user == "root" then
+                    roots.push({"user": c.user, "pass": c.pass})
+                else
+                    others.push({"user": c.user, "pass": c.pass})
+                end if
+            end for
+        end if
+    end for
+    for r in roots
+        out.push(r)
+    end for
+    for o in others
+        out.push(o)
+    end for
+    return out
+end function
+
+// Log in over a forwarded ssh/ftp port with an explicit credential list.
+// Returns a shell verified on boxIp (ssh preferred - an ftpShell can't launch),
+// or null. Connects from the player's own get_shell to pub + the forwarded port.
+loginShellWith = function(pubIp, boxIp, creds)
+    if creds == null or creds.len == 0 then return null
+    router = get_router(pubIp)
+    if router == null then return null
+    svcs = []
+    ports = used_ports(router)
+    if ports != null and typeof(ports) == "list" then
+        for p in ports
+            if p.is_closed then continue
+            if p.get_lan_ip != boxIp then continue
+            num = port_number(p)
+            sname = ""
+            info = port_info(router, p)
+            if info != null and typeof(info) == "string" then
+                parts = splitFirst(info)
+                if parts[0] != "" then sname = parts[0].lower
+            end if
+            if sname == "" then
+                if num == 21 then
+                    sname = "ftp"
+                else
+                    sname = "ssh"
+                end if
+            end if
+            if sname != "ssh" and sname != "ftp" then continue
+            svcs.push({"p": num, "s": sname})
+        end for
+    end if
+    if svcs.len == 0 then return null
+    for svc in svcs
+        if svc.s != "ssh" then continue
+        for cr in creds
+            sh = get_shell.connect_service(pubIp, svc.p, cr.user, cr.pass, "ssh")
+            if typeof(sh) == "shell" then
+                hc = sh.host_computer
+                if hc != null and hc.local_ip == boxIp then
+                    print("  <color=#55FF55>logged in as " + cr.user + " via ssh:" + svc.p + " - shell on " + boxIp + ".</color>")
+                    return sh
+                end if
+            end if
+        end for
+    end for
+    for svc in svcs
+        if svc.s != "ftp" then continue
+        for cr in creds
+            sh = get_shell.connect_service(pubIp, svc.p, cr.user, cr.pass, "ftp")
+            if typeof(sh) == "shell" then
+                hc = sh.host_computer
+                if hc != null and hc.local_ip == boxIp then
+                    print("  <color=#55FF55>logged in as " + cr.user + " via ftp:" + svc.p + " - shell on " + boxIp + ".</color>")
+                    return sh
+                end if
+            end if
+        end for
+    end for
+    return null
+end function
+
+// Gather creds (handle, else route; root first), optionally filter to onlyUser,
+// then log in. Returns a shell on boxIp or null.
+loginShell = function(pubIp, boxIp, acc, onlyUser)
+    creds = loginsFromHandle(acc)
+    if creds.len == 0 then creds = loginsFromRoute(pubIp, boxIp)
+    if onlyUser != "" then
+        filt = []
+        for c in creds
+            if c.user == onlyUser then filt.push(c)
+        end for
+        creds = filt
+    end if
+    return loginShellWith(pubIp, boxIp, creds)
+end function
+
 doRoot = function(pubIp, localIp)
     tgt = localIp
     if tgt == "" then tgt = pubIp
     print("<color=#55FFFF>ReCoil root @ " + tgt + "</color>  (escalate via root's own SSH)")
-    // FAST-FAIL (v2.55): if a full shell search already came up empty here, don't re-sweep
-    // all 29 vulns to rediscover there's no shell - root-via-SSH needs one to connect from.
-    if isShellless(tgt) then
-        print("  <color=#FFAA00>" + tgt + " exposes no shell by any lever we have - root-via-SSH needs a shell to connect from, so it can't run here.</color>")
-        print("  <color=#888888>(for a credentials job you don't need root - use the logins 'creds' read.)</color>")
-        return
-    end if
     // 1) root's password
     rootPass = rootPasswordFor(pubIp, localIp)
     if rootPass == "" then
@@ -101,7 +233,32 @@ doRoot = function(pubIp, localIp)
         return
     end if
     print("  <color=#55FF55>have root's password.</color>")
-    // 2) a shell on the victim to connect FROM
+    // LEVER 1 (v2.59): log in as root over the forwarded ssh/ftp port. Works even
+    // on a shell-less-foothold box (no shell-returning vuln) - no overflow needed.
+    if localIp != "" then
+        print("  trying a root ssh/ftp login on " + tgt + " ...")
+        rsh = loginShellWith(pubIp, localIp, [{"user": "root", "pass": rootPass}])
+        if rsh != null then
+            clearShellless(tgt)
+            print("  <color=#55FF55>ROOT SHELL on " + localIp + " (via ssh login)!</color>")
+            globals.lastAccess = {"kind": "shell", "val": rsh, "ip": localIp}
+            globals.lastShell = rsh
+            globals.lastShellIp = localIp
+            print("  cleaning the log as root ...")
+            state = cleanMachine(globals.lastAccess, localIp)
+            upsertRoute(pubIp, localIp, "root ssh login", [], state, {"type": "creds"})
+            return
+        end if
+        print("  <color=#888888>no root login landed (ssh/ftp not forwarded here, or login refused) - trying a shell-returning vuln ...</color>")
+    end if
+    // FAST-FAIL (v2.55): if a full shell search already came up empty here, don't re-sweep
+    // all 29 vulns to rediscover there's no shell - root-via-SSH needs one to connect from.
+    if isShellless(tgt) then
+        print("  <color=#FFAA00>" + tgt + " exposes no shell by any lever we have (no shell-returning vuln, and no ssh/ftp login route), so root can't land a shell here.</color>")
+        print("  <color=#888888>(for a credentials job you don't need root - use the logins 'creds' read.)</color>")
+        return
+    end if
+    // LEVER 2: a shell on the victim to connect FROM
     print("  getting a shell on " + tgt + " to connect from ...")
     vsh = getVictimShell(pubIp, localIp)
     if vsh == null then

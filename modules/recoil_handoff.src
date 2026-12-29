@@ -22,6 +22,24 @@ doHandoff = function()
     if acc isa map and acc.hasIndex("ip") then ip = acc.ip
     kind = "?"
     if acc isa map and acc.hasIndex("kind") then kind = acc.kind
+    // LEVER (v2.59): if we hold a non-shell handle but can recover a login, land a
+    // shell by logging in over the forwarded ssh/ftp port (works on a shell-less-
+    // foothold box) so the handoff can still run. No overflow needed.
+    if kind != "shell" and ip != "?" then
+        pub = resolvePubFor(ip)
+        if pub != "" then
+            print("<color=#888888>no shell held on " + ip + " - trying a credentialed ssh/ftp login to land one for the handoff ...</color>")
+            lsh = loginShell(pub, ip, acc, "")
+            if lsh != null then
+                globals.lastShell = lsh
+                globals.lastShellIp = ip
+                globals.lastAccess = {"kind": "shell", "val": lsh, "ip": ip}
+                clearShellless(ip)
+                acc = globals.lastAccess
+                kind = "shell"
+            end if
+        end if
+    end if
     if kind != "shell" then
         // HONEST shell-less state (v2.55): if a full shell search already came up empty on
         // this box, don't tell the player to re-run the commands that just failed.

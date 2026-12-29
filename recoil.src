@@ -53,7 +53,7 @@
 //
 // =====================================================================
 
-RECOIL_VERSION = "2.58"
+RECOIL_VERSION = "2.59"
 
 // ---------- command-line arguments (handled BEFORE loading libs) ----------
 arg0 = ""
@@ -596,7 +596,10 @@ while true
                 end if
             end if
             doDed(dpub, dlip)
-            refreshStatus(dpub, dlip)
+            // status reflects the box we actually hold (the staff box), not the DB
+            dheld = dlip
+            if lastAccess != null and lastAccess isa map and lastAccess.hasIndex("ip") then dheld = lastAccess.ip
+            refreshStatus(dpub, dheld)
         end if
     else if cmd == "fetch" then
         if tok.len == 2 then
