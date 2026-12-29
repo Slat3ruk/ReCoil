@@ -402,3 +402,116 @@ doBrowse = function(pathArg)
         end if
     end while
 end function
+
+// ---------- locate a file (find) + run a program on the target (launch) ------
+// For the CHANGE-A-RECORD missions (PoliceRecords.exe / StudentViewer.exe - "change
+// a value in a record", a simulated DB edit) and file-retrieval: `find <name>` locates
+// the .exe/file on the target, then `launch <path>` starts it (or `term` drops Burt
+// into a shell to run it). The actual record EDIT stays a human step - the tool only
+// gains access, locates, and hands off. READ/locate + handoff only, NO auto-editing.
+
+findQuery = ""
+findMatches = []
+findVisited = 0
+
+findWalk = function(folder, path, depth)
+    if folder == null or not (folder isa map) then return
+    if globals.findVisited >= 400 then return
+    if globals.findMatches.len >= 50 then return
+    if depth > 12 then return
+    globals.findVisited = globals.findVisited + 1
+    files = folder.get_files
+    if files isa list then
+        for f in files
+            if f == null or not (f isa map) then continue
+            nm = f.name
+            if nm == null then continue
+            if nm.lower.indexOf(globals.findQuery) != null then
+                globals.findMatches.push(path + "/" + nm)
+                if globals.findMatches.len >= 50 then return
+            end if
+        end for
+    end if
+    subs = folder.get_folders
+    if subs isa list then
+        for d in subs
+            if globals.findMatches.len >= 50 then break
+            if globals.findVisited >= 400 then break
+            if d == null or not (d isa map) then continue
+            dn = d.name
+            if dn == null then continue
+            child = path + "/" + dn
+            findWalk(d, child, depth + 1)
+        end for
+    end if
+end function
+
+doFind = function(query)
+    if globals.lastAccess == null then
+        print("<color=#FF5555>no target held - land access first (creds/jump/root), then find.</color>")
+        return
+    end if
+    if query == null or query.trim == "" then
+        print("<color=#FFAA00>usage: find <name>   (search the target's filesystem for a file by name, e.g. find PoliceRecords)</color>")
+        return
+    end if
+    root = accFile(globals.lastAccess, "/")
+    if root == null or not (root isa map) then
+        print("<color=#FFAA00>can't open / on " + fileTargetTag() + " (no access, or a limited handle).</color>")
+        return
+    end if
+    globals.findQuery = query.trim.lower
+    globals.findMatches = []
+    globals.findVisited = 0
+    print("<color=#55FFFF>searching " + fileTargetTag() + " for '" + query.trim + "' ...</color>")
+    findWalk(root, "", 0)
+    n = globals.findMatches.len
+    if n == 0 then
+        print("  <color=#FFAA00>no file matching '" + query.trim + "' found (searched " + globals.findVisited + " folder(s); may be permission-limited or deeper than the search cap).</color>")
+        return
+    end if
+    cap = ""
+    if n >= 50 then cap = " (showing the first 50)"
+    print("  <color=#55FF55>" + n + " match(es)" + cap + ":</color>")
+    for m in globals.findMatches
+        print("    " + m)
+    end for
+    print("  <color=#888888>read one with 'cat <path>', run one with 'launch <path>', or 'term' to drop into a shell on the target.</color>")
+end function
+
+doLaunch = function(arg)
+    if globals.lastAccess == null then
+        print("<color=#FF5555>no target held - land access first (creds/jump/root), then launch.</color>")
+        return
+    end if
+    if arg == null or arg.trim == "" then
+        print("<color=#FFAA00>usage: launch <path> [args]   (run a program on the target - e.g. a mission's .exe)</color>")
+        return
+    end if
+    a = arg.trim
+    path = a
+    args = ""
+    sp = a.indexOf(" ")
+    if sp != null then
+        path = a[:sp]
+        args = a[sp + 1:].trim
+    end if
+    // launching runs on the shell's OWN machine, so we need a SHELL on the target.
+    sh = null
+    if globals.lastShell != null and globals.lastShellIp == globals.lastAccess.ip then sh = globals.lastShell
+    if sh == null and globals.lastAccess.kind == "shell" then sh = globals.lastAccess.val
+    if sh == null then
+        print("  <color=#FFAA00>launch needs a SHELL on the target - you hold a '" + globals.lastAccess.kind + "' handle. Get a shell with jump/root, then 'launch' or 'term' to run it.</color>")
+        return
+    end if
+    print("<color=#55FFFF>launching " + path + " on " + fileTargetTag() + " ...</color>")
+    res = sh.launch(path, args)
+    if typeof(res) == "string" then
+        print("  <color=#FF5555>launch failed: " + res + "</color>")
+    else if res == 1 then
+        print("  <color=#55FF55>started " + path + " on " + fileTargetTag() + ".</color>")
+        print("  <color=#888888>if its interface didn't open for you here, use 'term' to drop into a shell on the target and run it there - then change the record yourself.</color>")
+    else
+        print("  <color=#FFAA00>launch returned " + res + " (0 = failed, or it was on a 2s cooldown). Try 'term' to run it from a shell on the target.</color>")
+    end if
+end function
