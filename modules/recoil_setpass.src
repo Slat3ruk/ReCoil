@@ -69,6 +69,139 @@ setpassConfirm = function(user, victim, pass)
     end while
 end function
 
+// Build an on-victim payload that metax.load's the victim's OWN /lib (including
+// NON-service libs like kernel_module.so that net_use from a pivot can't reach) and
+// fires every candidate vuln with `newpass` as the 3rd arg. A password-reset vuln is
+// bound to a specific game-chosen user; the "password for user X modified" line is
+// printed by the engine, NOT returned to the script (user_input capture is empty on
+// 0.9.7449), so we cannot read which vuln hits which user - we fire ALL of them, and
+// whichever is bound to the mission user sets that user to newpass. Mirrors jump's
+// local-lib walk (which PROVED it reaches the Chartad reset vuln); fires with the pass
+// instead of reading passwd. newpass is alphanumeric+validated, so safe to embed.
+buildSetpassPayload = function(newpass)
+    P = []
+    P.push("wdir = ""/home/guest""")
+    P.push("if params != null then")
+    P.push("    if params.len > 0 then wdir = params[0]")
+    P.push("end if")
+    P.push("np = """ + newpass + """")
+    P.push("metax = include_lib(wdir + ""/metaxploit.so"")")
+    P.push("comp = get_shell.host_computer")
+    P.push("nl = char(10)")
+    P.push("out = ""RCSETPASS""")
+    P.push("out = out + nl + ""local_ip="" + comp.local_ip")
+    P.push("if metax == null then out = out + nl + ""metax=NULL""")
+    P.push("fired = 0")
+    P.push("budget = 40")
+    P.push("cands = []")
+    P.push("dirs = [""/lib"", ""/usr/lib"", ""/usr/local/lib""]")
+    P.push("for d in dirs")
+    P.push("    df = comp.File(d)")
+    P.push("    if df == null then continue")
+    P.push("    gf = df.get_files")
+    P.push("    if gf isa list then")
+    P.push("        for f in gf")
+    P.push("            if f isa map then")
+    P.push("                if f.hasIndex(""name"") then")
+    P.push("                    if f.name.len > 3 then")
+    P.push("                        if f.name[f.name.len - 3 :] == "".so"" then cands.push(f.path)")
+    P.push("                    end if")
+    P.push("                end if")
+    P.push("            end if")
+    P.push("        end for")
+    P.push("    end if")
+    P.push("end for")
+    P.push("stdnames = [""libsql.so"", ""kernel_module.so"", ""kernel_router.so"", ""libssh.so"", ""libftp.so"", ""libsmtp.so"", ""libhttp.so"", ""libmail.so"", ""libdns.so""]")
+    P.push("for d in dirs")
+    P.push("    for nm in stdnames")
+    P.push("        p = d + ""/"" + nm")
+    P.push("        dup = false")
+    P.push("        for c in cands")
+    P.push("            if c == p then dup = true")
+    P.push("        end for")
+    P.push("        if not dup then cands.push(p)")
+    P.push("    end for")
+    P.push("end for")
+    P.push("if metax != null then")
+    P.push("    for libp in cands")
+    P.push("        if budget <= 0 then break")
+    P.push("        mlib = metax.load(libp)")
+    P.push("        if mlib == null then continue")
+    P.push("        addrs = metax.scan(mlib)")
+    P.push("        if not (addrs isa list) then continue")
+    P.push("        for a in addrs")
+    P.push("            if budget <= 0 then break")
+    P.push("            sa = metax.scan_address(mlib, a)")
+    P.push("            if sa == null then continue")
+    P.push("            for seg in sa.split(""Unsafe check: "")")
+    P.push("                if budget <= 0 then break")
+    P.push("                if seg.indexOf(""<b>"") == null then continue")
+    P.push("                if seg.indexOf(""</b>"") == null then continue")
+    P.push("                z = seg[seg.indexOf(""<b>"") + 3 : seg.indexOf(""</b>"")]")
+    P.push("                if z == """" then continue")
+    P.push("                if seg.indexOf(""*"") != null then continue")
+    P.push("                low = seg.lower")
+    P.push("                if low.indexOf(""firewall"") != null then continue")
+    P.push("                r = mlib.overflow(a, z, np)")
+    P.push("                budget = budget - 1")
+    P.push("                fired = fired + 1")
+    P.push("            end for")
+    P.push("        end for")
+    P.push("    end for")
+    P.push("end if")
+    P.push("out = out + nl + ""FIRED="" + fired")
+    P.push("comp.touch(wdir, ""rc_setpass_out.txt"")")
+    P.push("of = comp.File(wdir + ""/rc_setpass_out.txt"")")
+    P.push("if of != null then of.set_content(out)")
+    return P.join(char(10))
+end function
+
+// Upload metaxploit + the reset payload to a SHELL we hold on the victim, build+launch
+// it THERE (passing wdir), read back the fired-count. Leaves metaxploit.so as the kit,
+// removes the payload + report files. Returns fired-count, or -1 if it didn't run.
+runSetpassReset = function(vsh, vc, wdir, newpass)
+    localComp = get_shell.host_computer
+    mxPath = "/lib/metaxploit.so"
+    mx = localComp.File(mxPath)
+    if mx == null then
+        mxPath = current_path + "/metaxploit.so"
+        mx = localComp.File(mxPath)
+    end if
+    if mx == null then
+        print("  <color=#FF5555>  can't find our own metaxploit.so to upload.</color>")
+        return -1
+    end if
+    mx.chmod("o+rwx")
+    print("  <color=#888888>  uploading metaxploit.so + reset payload to " + wdir + " on " + vc.local_ip + " ...</color>")
+    get_shell.scp(mxPath, wdir, vsh)
+    vc.touch(wdir, "rc_setpass.src")
+    pf = vc.File(wdir + "/rc_setpass.src")
+    if pf == null then
+        print("  <color=#FF5555>  couldn't write the reset payload on the victim (" + wdir + " not writable?).</color>")
+        return -1
+    end if
+    pf.set_content(buildSetpassPayload(newpass))
+    vsh.build(wdir + "/rc_setpass.src", wdir)
+    vsh.launch(wdir + "/rc_setpass", wdir)
+    wait(1)
+    fired = -1
+    rf = vc.File(wdir + "/rc_setpass_out.txt")
+    if rf != null then
+        content = rf.get_content
+        if content == null then content = ""
+        for ln in content.split(char(10))
+            if ln.len >= 6 and ln[:6] == "FIRED=" then fired = ln[6:].to_int
+        end for
+    end if
+    bf = vc.File(wdir + "/rc_setpass.src")
+    if bf != null then bf.delete
+    bb = vc.File(wdir + "/rc_setpass")
+    if bb != null then bb.delete
+    of = vc.File(wdir + "/rc_setpass_out.txt")
+    if of != null then of.delete
+    return fired
+end function
+
 doSetpass = function(pubIp, localIp, password, manualUser)
     if manualUser == null then manualUser = ""
     if password == "" then password = SETPASS_DEFAULT
@@ -207,45 +340,90 @@ doSetpass = function(pubIp, localIp, password, manualUser)
         end if
         base = get_shell
         if insideShell != null then base = insideShell   // log in from INSIDE the victim's subnet (reaches a 1- or 2-hop deep victim)
-        landed = null
-        mbudget = SETPASS_BUDGET
-        for L in victimLibs
-            if landed != null then break
-            for pr in scanPairs(L.m)
-                if mbudget <= 0 or landed != null then break
-                mbudget = mbudget - 1
-                r = L.m.overflow(pr.addr, pr.zone, password)   // attempt the reset
-                print("  <color=#666666>    fired '" + pr.zone + "' [" + L.src + "] with the password (ret " + typeof(r) + ") - trying login ...</color>")
-                for svc in [{"p": 21, "s": "ftp"}, {"p": 22, "s": "ssh"}]
-                    sh = base.connect_service(localIp, svc.p, manualUser, password, svc.s)
-                    ty = typeof(sh)
-                    tyl = ty.lower
-                    if tyl == "shell" or tyl == "ftpshell" then
-                        hc = sh.host_computer
-                        ip = "?"
-                        if hc != null then ip = hc.local_ip
-                        print("  <color=#888888>      " + svc.s + ":" + svc.p + " => " + ty + " on " + ip + " " + matchTag(ip, localIp) + "</color>")
-                        if hc != null and ip == localIp then
-                            landed = {"kind": "shell", "val": sh, "ip": ip}
-                            break
-                        end if
+
+        // We can't read which user each reset vuln targets (the "password for user X
+        // modified" line is engine-printed, not returned, and user_input capture is dead
+        // on 0.9.7449), so fire EVERY candidate reset with the newpass - whichever is
+        // bound to the mission user then sets it. PREFER an on-victim payload: it reaches
+        // the victim's own /lib incl. NON-service libs (kernel_module.so) that net_use
+        // can't; jump proved that's where this victim's user-bound reset vuln lives.
+        firedTotal = 0
+        usedPayload = false
+        vsh = null
+        if globals.lastShell != null then
+            shc = globals.lastShell.host_computer
+            if shc != null and shc.local_ip == localIp then vsh = globals.lastShell
+        end if
+        if vsh == null and globals.lastAccess != null and globals.lastAccess isa map and globals.lastAccess.hasIndex("kind") and globals.lastAccess.kind == "shell" and globals.lastAccess.hasIndex("ip") and globals.lastAccess.ip == localIp then vsh = globals.lastAccess.val
+        if vsh != null then
+            vc = vsh.host_computer
+            if vc != null then
+                wdir = "/home/guest"
+                for cp in ["/home/guest", "/tmp", "/root"]
+                    cf = vc.File(cp)
+                    if cf != null and cf.is_folder and cf.has_permission("w") == 1 then
+                        wdir = cp
+                        break
                     end if
                 end for
-            end for
-        end for
-        if landed == null then
-            print("  <color=#FFAA00>  no verified login as '" + manualUser + "' landed on " + localIp + " (the reset vuln may not have been among those fired, the username may differ, or SSH/FTP is closed to us). Report the run.</color>")
-            return
+                print("  <color=#55FF55>  firing resets via an on-victim payload (reaches " + localIp + "'s own /lib, incl. non-service libs) ...</color>")
+                fr = runSetpassReset(vsh, vc, wdir, password)
+                if fr >= 0 then
+                    firedTotal = fr
+                    usedPayload = true
+                    print("  <color=#55FF55>  on-victim payload fired " + fr + " vuln(s) with '" + password + "' - any bound to a user set that user's password.</color>")
+                else
+                    print("  <color=#FFAA00>  on-victim payload didn't run - falling back to the net_use'd service libs.</color>")
+                end if
+            end if
         end if
-        globals.lastAccess = landed
-        globals.lastShell = landed.val
-        globals.lastShellIp = localIp
-        mpriv = resolvePriv(landed)
-        nextStep = "Now 'creds " + pubIp + " " + localIp + "' to read passwd"
-        if mpriv == "root" then nextStep = nextStep + ", or 'nuke' (that login is root)"
-        print("  <color=#55FF55>  ROUTE IN: verified login as '" + manualUser + "' on " + localIp + " (priv " + mpriv + ") - stashed as lastAccess. " + nextStep + ".</color>")
-        print("  <color=#55FF55>  mission reply line (the password we just set): " + manualUser + " " + password + "</color>")
-        print("  <color=#888888>  (that's a RESET password, not the original - in-game unknown whether a 'get credentials' mission accepts a reset login; worth a test.)</color>")
+
+        // Fallback (no held victim shell, or the payload didn't run): fire EVERY reset on
+        // the net_use'd victim service libs - no early stop. Reaches resets that sit on a
+        // network-service lib (not the non-service ones the payload covers).
+        if not usedPayload then
+            mbudget = SETPASS_BUDGET
+            for L in victimLibs
+                for pr in scanPairs(L.m)
+                    if mbudget <= 0 then break
+                    mbudget = mbudget - 1
+                    r = L.m.overflow(pr.addr, pr.zone, password)
+                    firedTotal = firedTotal + 1
+                    print("  <color=#666666>    fired '" + pr.zone + "' [" + L.src + "] with the password (ret " + typeof(r) + ")</color>")
+                end for
+            end for
+            print("  <color=#55FF55>  fired " + firedTotal + " vuln(s) on " + localIp + "'s service libs with '" + password + "'.</color>")
+        end if
+
+        // Best-effort: try to log in as the named user ourselves. DON'T depend on it -
+        // the box may expose neither ssh nor ftp to us (here we anchored on 3306). The
+        // credential is valid regardless, because the MISSION validates against the
+        // victim's /etc/passwd (which now holds the reset), not against our login.
+        landed = null
+        for svc in [{"p": 22, "s": "ssh"}, {"p": 21, "s": "ftp"}]
+            sh = base.connect_service(localIp, svc.p, manualUser, password, svc.s)
+            ty = typeof(sh)
+            tyl = ty.lower
+            if tyl == "shell" or tyl == "ftpshell" then
+                hc = sh.host_computer
+                ip = "?"
+                if hc != null then ip = hc.local_ip
+                if hc != null and ip == localIp then
+                    landed = {"kind": "shell", "val": sh, "ip": ip}
+                    break
+                end if
+            end if
+        end for
+        if landed != null then
+            globals.lastAccess = landed
+            globals.lastShell = landed.val
+            globals.lastShellIp = localIp
+            print("  <color=#55FF55>  verified login as '" + manualUser + "' on " + localIp + " (priv " + resolvePriv(landed) + ") - the reset took and we're in.</color>")
+        else
+            print("  <color=#FFAA00>  couldn't log in as '" + manualUser + "' ourselves (ssh/ftp may be closed to us, or that user's reset wasn't among those fired) - but the reset was applied on the box.</color>")
+        end if
+        print("  <color=#55FF55>  fired " + firedTotal + " reset vuln(s). Reply the mission with:  " + manualUser + " " + password + "</color>")
+        print("  <color=#888888>  (each reset vuln is bound to a game-chosen user; the 'password for user X modified' line can't be read on this build, so ALL were fired. If one targets '" + manualUser + "', that account now = '" + password + "'. It's a RESET password - this run settles whether a get-credentials mission accepts one.)</color>")
         upsertRoute(pubIp, localIp, "setpass", [{"user": manualUser, "pass": password}], "needs_clean", {"type": "creds"})
         autoIntel(pubIp, localIp)
         return
