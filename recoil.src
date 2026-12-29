@@ -53,7 +53,7 @@
 //
 // =====================================================================
 
-RECOIL_VERSION = "2.47"
+RECOIL_VERSION = "2.48"
 
 // ---------- command-line arguments (handled BEFORE loading libs) ----------
 arg0 = ""
@@ -83,6 +83,7 @@ if arg0 == "-h" or arg0 == "--help" or arg0 == "-help" or arg0 == "help" then
     print("  browse [path]                  Interactive file browser window (also tree).")
     print("  find <name>                    Locate a file on the target by name (also locate).")
     print("  launch <path> [args]           Run a program on the target, e.g. a mission .exe (also run).")
+    print("  fetch <pub> <local> <path>     Gain access + download a file to your PC (also fetch <path>).")
     print("  get <remote> [localFolder]     Download a file from the target (scp).")
     print("  put <local> [remoteFolder]     Upload a file to the target (scp).")
     print("  intel <pubIp> <localIp>        Collate a recon report (host, access, ports,")
@@ -231,6 +232,8 @@ while true
         print("                               change-a-record mission .exe (PoliceRecords/StudentViewer)")
         print("  launch <path> [args]         run a program on the target (also run); then change the record")
         print("                               yourself, or 'term' to do it in a shell - the edit stays manual")
+        print("  fetch <pub> <local> <path>   gain access + download a file to your PC (home_dir); also")
+        print("                               'fetch <path>' on the held target; reads from a computer handle too")
         print("                                (works on any held handle; no args = current dir)")
         print("  get <remote> [localFolder]   download a file from the target (scp; needs a shell)")
         print("  put <local> [remoteFolder]   upload a file to the target (scp; e.g. your kit)")
@@ -523,6 +526,14 @@ while true
         p = ""
         if tok.len >= 2 then p = line[line.indexOf(" ") + 1:].trim
         doLaunch(p)
+    else if cmd == "fetch" then
+        if tok.len == 2 then
+            doFetch("", "", tok[1])
+        else if tok.len >= 4 then
+            doFetch(tok[1], tok[2], tok[3])
+        else
+            print("usage: fetch <pub> <local> <path>   (gain access + download a file to your PC); or fetch <path> on the held target")
+        end if
     else if cmd == "get" or cmd == "download" then
         if tok.len < 2 then
             print("usage: get <remotePath> [localFolder]")
