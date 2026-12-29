@@ -1,0 +1,242 @@
+
+// ---------- target intel / recon report (ANE3-style) -----------------
+// COLLATE what ReCoil already recovered about a target into one report,
+// WRITE it to a file on OUR OWN machine (home_dir, beside recoil_routes.txt),
+// and DISPLAY it in a window that fills section by section. Read/collate/
+// write-own-PC/display only - NO exploitation, NO escalation, NO destruction.
+// Every field comes from data ReCoil already has: the route vault (users +
+// deciphered passwords, the lever that got in, log state, mission fields) and
+// the live session (the handle we hold + its privilege, scanned ports, host).
+
+INTEL_PATH = home_dir + "/recoil_intel.txt"
+
+orDash = function(s)
+    if s == null or s == "" then return "-"
+    return s
+end function
+
+orUnknown = function(s)
+    if s == null or s == "" then return "(unknown)"
+    return s
+end function
+
+viaOrUnknown = function(v)
+    if v == null or v == "" then return "(not recorded)"
+    return v
+end function
+
+// "user : pass" lines (pass blank = not deciphered)
+loginsText = function(logins)
+    if logins == null or logins.len == 0 then return "(none recovered yet)"
+    lines = []
+    for c in logins
+        pw = c.pass
+        if pw == "" then pw = "(not deciphered)"
+        lines.push(c.user + " : " + pw)
+    end for
+    return lines.join(char(10))
+end function
+
+portsText = function(ports)
+    if ports == null or ports.len == 0 then return "(no scan recorded)"
+    lines = []
+    for p in ports
+        st = "open"
+        if p.closed then st = "closed"
+        lines.push(pad("" + p.num, 7) + pad(p.service, 16) + pad(p.version, 12) + st)
+    end for
+    return lines.join(char(10))
+end function
+
+// Assemble the intel record for pub/local from the route vault + live state.
+buildIntel = function(pub, local)
+    rec = {"pub": pub, "local": local, "host": "", "priv": "", "handle": "", "via": "", "logins": [], "logState": "unknown", "type": "creds", "mailId": "", "client": "", "wantUser": "", "answered": "0", "ports": []}
+    // saved route: prefer an exact pub+local match, else by local alone
+    r = null
+    routes = loadRoutes()
+    for rt in routes
+        if rt.pub == pub and rt.local == local then
+            r = rt
+            break
+        end if
+    end for
+    if r == null and local != "" then
+        for rt in routes
+            if rt.local == local then
+                r = rt
+                break
+            end if
+        end for
+    end if
+    if r != null then
+        rec.via = r.via
+        rec.logins = r.logins
+        rec.logState = r.logState
+        rec.type = r.type
+        rec.mailId = r.mailId
+        rec.client = r.client
+        rec.wantUser = r.wantUser
+        rec.answered = r.answered
+        if rec.pub == "" then rec.pub = r.pub
+        if rec.local == "" then rec.local = r.local
+    end if
+    // live handle, if we currently hold one on this machine
+    acc = globals.lastAccess
+    if acc != null and acc isa map and acc.hasIndex("ip") and (acc.ip == rec.local or acc.ip == rec.pub) then
+        if acc.hasIndex("kind") then rec.handle = acc.kind
+        rec.priv = resolvePriv(acc)
+        c = accessComputer(acc)
+        if c != null then
+            nm = c.get_name
+            if nm != null then rec.host = nm
+        end if
+    end if
+    // scanned ports, if the last scan was this target
+    if globals.targetIp == rec.local or globals.targetIp == rec.pub then
+        for row in globals.scanRows
+            rec.ports.push(row)
+        end for
+    end if
+    return rec
+end function
+
+// Plain-text report block for the file (no rich-text tags).
+intelText = function(rec)
+    L = []
+    L.push("================ ReCoil intel ================")
+    L.push("time   : " + current_date)
+    L.push("target : " + rec.pub + " -> " + rec.local)
+    L.push("host   : " + orUnknown(rec.host))
+    accl = "(not currently held)"
+    if rec.handle != "" then accl = rec.handle + " / " + rec.priv
+    L.push("access : " + accl)
+    L.push("way in : " + viaOrUnknown(rec.via))
+    L.push("log    : " + rec.logState)
+    L.push("ports  :")
+    if rec.ports.len == 0 then
+        L.push("    (no scan recorded)")
+    else
+        for p in rec.ports
+            st = "open"
+            if p.closed then st = "closed"
+            L.push("    " + p.num + "  " + p.service + " " + p.version + "  [" + st + "]")
+        end for
+    end if
+    L.push("users / passwords (" + rec.logins.len + "):")
+    if rec.logins.len == 0 then
+        L.push("    (none recovered yet)")
+    else
+        for c in rec.logins
+            pw = c.pass
+            if pw == "" then pw = "(not deciphered)"
+            L.push("    " + c.user + " : " + pw)
+        end for
+    end if
+    if rec.wantUser != "" or rec.client != "" or rec.mailId != "" then
+        L.push("mission: user=" + orDash(rec.wantUser) + " client=" + orDash(rec.client) + " mailId=" + orDash(rec.mailId) + " answered=" + rec.answered)
+    end if
+    rep = routeReply(rec)
+    if rep != "" then L.push("reply  : " + rep)
+    L.push("")
+    return L.join(char(10))
+end function
+
+// Append the report block to the intel file on OUR machine (create if missing).
+writeIntel = function(rec)
+    block = intelText(rec)
+    f = comp.File(INTEL_PATH)
+    if f == null then
+        slash = INTEL_PATH.lastIndexOf("/")
+        folder = INTEL_PATH[:slash]
+        if folder == "" then folder = "/"
+        fname = INTEL_PATH[slash + 1:]
+        comp.touch(folder, fname)
+        f = comp.File(INTEL_PATH)
+    end if
+    if f == null then return "couldn't create " + INTEL_PATH
+    old = ""
+    if not f.is_binary then
+        c = f.get_content
+        if c != null and typeof(c) == "string" then old = c
+    end if
+    body = old
+    if body != "" then body = body + char(10)
+    body = body + block
+    res = f.set_content(body)
+    if typeof(res) == "string" and res.len > 0 then return res
+    return ""
+end function
+
+// Live-populating window: the report fills section by section (brief waits
+// between adds so it visibly builds, ANE3-style). A Close button + close event.
+showIntelWindow = function(rec)
+    win = create_window("ReCoil intel - " + rec.local, 580, 470)
+    if win == null then return
+    win.show
+    win.add_label("hdr", "<b>TARGET INTEL</b>   " + rec.pub + " -> " + rec.local)
+    wait(0.2)
+    win.add_label("host", "host: " + orUnknown(rec.host))
+    wait(0.15)
+    accl = "access: (not currently held)"
+    if rec.handle != "" then accl = "access: " + rec.handle + " / " + rec.priv
+    win.add_label("acc", accl)
+    wait(0.15)
+    win.add_label("via", "way in: " + viaOrUnknown(rec.via))
+    wait(0.15)
+    win.add_label("log", "log state: " + rec.logState)
+    wait(0.2)
+    win.add_label("plbl", "ports:")
+    win.add_textarea("ports", portsText(rec.ports), 5)
+    wait(0.2)
+    win.add_label("ulbl", "users / passwords (" + rec.logins.len + "):")
+    win.add_textarea("users", loginsText(rec.logins), 8)
+    wait(0.2)
+    if rec.wantUser != "" or rec.client != "" or rec.mailId != "" then
+        win.add_label("mlbl", "mission: user=" + orDash(rec.wantUser) + "  client=" + orDash(rec.client) + "  mailId=" + orDash(rec.mailId))
+        wait(0.15)
+    end if
+    rep = routeReply(rec)
+    if rep != "" then win.add_label("reply", "<b>reply:</b> " + rep)
+    win.add_label("saved", "<color=#888888>written to " + INTEL_PATH + "</color>")
+    win.add_button("bClose", "Close")
+    while true
+        ev = win.wait_event
+        if ev == null then continue
+        if ev.type == "close" then return
+        if ev.type == "click" and ev.id == "bClose" then
+            win.close
+            return
+        end if
+    end while
+end function
+
+// `intel` command: collate, write the file, show the live window.
+doIntel = function(pub, local)
+    if pub == "" and local == "" then
+        print("<color=#FFAA00>no target - usage: intel <pubIp> <localIp>  (or intel #N, or intel on a held target)</color>")
+        return
+    end if
+    rec = buildIntel(pub, local)
+    accl = "(not held)"
+    if rec.handle != "" then accl = rec.handle + "/" + rec.priv
+    print("<color=#55FFFF>intel " + rec.pub + " -> " + rec.local + "</color>")
+    print("  access: " + accl + "   way in: " + viaOrUnknown(rec.via) + "   log: " + rec.logState)
+    print("  " + rec.logins.len + " login(s) recovered, " + rec.ports.len + " port(s) scanned")
+    err = writeIntel(rec)
+    if err == "" then
+        print("  <color=#55FF55>report written to " + INTEL_PATH + " - open it in your in-game editor/FileExplorer</color>")
+    else
+        print("  <color=#FFAA00>couldn't write the report file: " + err + "</color>")
+    end if
+    showIntelWindow(rec)
+end function
+
+// Auto-append called at the end of creds/jump/setpass runs, so the intel file
+// accumulates as Burt works targets. Writes only when there's something to
+// record (logins recovered or a handle held), to avoid empty entries.
+autoIntel = function(pub, local)
+    rec = buildIntel(pub, local)
+    if rec.logins.len == 0 and rec.handle == "" then return
+    err = writeIntel(rec)
+    if err == "" then print("  <color=#888888>intel appended to " + INTEL_PATH + "</color>")
+end function

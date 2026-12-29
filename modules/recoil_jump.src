@@ -354,6 +354,7 @@ doJumpResult = function(content, localIp, pubIp, wantUser)
     end if
     upsertRoute(pubIp, localIp, "jump local-root", creds, "needs_clean", {"type": "creds", "wantUser": wantUser})
     showCredsWindow(localIp, creds, reply, wantUser)
+    autoIntel(pubIp, localIp)
     return {"ok": true, "creds": creds, "reply": reply}
 end function
 
@@ -398,9 +399,13 @@ end function
 // input line (Hex hack.src:111). If the build does NOT, this BLOCKS until Enter is
 // pressed (then returns ""). Hence verify-first + default off. Guarded to a string.
 captureLine = function()
-    cap = user_input("")
-    if cap == null or typeof(cap) != "string" then return ""
-    return cap.trim
+    // DISABLED on 0.9.7449: user_input("") does NOT return the terminal's
+    // pre-filled line on this build - it BLOCKS until Burt presses Enter and
+    // then returns empty (this was the "having to press Enter a lot" bug during
+    // setpass/jump). Capture was always empty here anyway, so skip the blocking
+    // call and return "". (If a future build restores pre-filled-line capture,
+    // re-enable: cap = user_input(""); return a guarded cap.trim.)
+    return ""
 end function
 
 // Fire ONE vuln: decrement budget, tally, classify, print the vuln's own scan
