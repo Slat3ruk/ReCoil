@@ -53,7 +53,7 @@
 //
 // =====================================================================
 
-RECOIL_VERSION = "2.51"
+RECOIL_VERSION = "2.52"
 
 // ---------- command-line arguments (handled BEFORE loading libs) ----------
 arg0 = ""
@@ -317,6 +317,16 @@ while true
                     end if
                 end if
                 if wu.lower == "diag" then wu = ""   // 'diag' is the debug flag, not a username
+                // `creds <localIp>` (one IP) - resolve the public IP from the live/saved
+                // route, same as jump, so a victim-only IP doesn't dead-end "No route".
+                if lip == "" and is_valid_ip(pub) == 1 then
+                    rp = resolvePubFor(pub)
+                    if rp != "" then
+                        lip = pub
+                        pub = rp
+                        print("<color=#888888>using route " + pub + " -> " + lip + " (you gave only the victim IP).</color>")
+                    end if
+                end if
                 doCreds(pub, lip, wu)
                 refreshStatus(pub, lip)
             end if
@@ -368,6 +378,14 @@ while true
                 rpub = tok[1]
                 rlip = ""
                 if tok.len >= 3 and is_valid_ip(tok[2]) == 1 then rlip = tok[2]
+                if rlip == "" and is_valid_ip(rpub) == 1 then
+                    rp = resolvePubFor(rpub)
+                    if rp != "" then
+                        rlip = rpub
+                        rpub = rp
+                        print("<color=#888888>using route " + rpub + " -> " + rlip + " (you gave only the victim IP).</color>")
+                    end if
+                end if
                 doRoot(rpub, rlip)
                 refreshStatus(rpub, rlip)
             end if
@@ -396,6 +414,14 @@ while true
                         if tok.len >= 4 then pwu = tok[3]
                     else
                         pwu = tok[2]
+                    end if
+                end if
+                if plip == "" and is_valid_ip(ppub) == 1 then
+                    rp = resolvePubFor(ppub)
+                    if rp != "" then
+                        plip = ppub
+                        ppub = rp
+                        print("<color=#888888>using route " + ppub + " -> " + plip + " (you gave only the victim IP).</color>")
                     end if
                 end if
                 doPivot(ppub, plip, pwu)
