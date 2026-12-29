@@ -137,6 +137,50 @@ doCd = function(pathArg)
     print("<color=#888888>" + fileTargetTag() + ":" + globals.fcwd + "</color>")
 end function
 
+// READ a file's content to the terminal, by exact path, via accFile - works on ANY
+// handle (computer/shell/file), unlike get/put which are scp (shell-only). Read-only:
+// no delete, no escalation. Lets Burt read Mail/notes/a clue/the target file on a
+// shell-less, computer-only victim where get is refused. Guards binary/no-perm, caps
+// huge files so the terminal isn't flooded.
+doCat = function(pathArg)
+    if globals.lastAccess == null then
+        print("<color=#FF5555>no target held - land access first (creds/jump/root/setpass), then read.</color>")
+        return
+    end if
+    if pathArg == null or pathArg.trim == "" then
+        print("usage: cat <path>   (read a file's content; also 'read' / 'view')")
+        return
+    end if
+    path = filePathResolve(pathArg)
+    node = accFile(globals.lastAccess, path)
+    if node == null or not (node isa map) then
+        print("<color=#FFAA00>can't open " + path + " on " + fileTargetTag() + " (no access, or it doesn't exist).</color>")
+        return
+    end if
+    if node.is_folder then
+        print("<color=#FFAA00>" + path + " is a folder - use 'ls " + path + "' to list it.</color>")
+        return
+    end if
+    if node.has_permission("r") != 1 then
+        print("<color=#FFAA00>no read permission on " + path + " (the handle we hold can't read it - try a higher-priv handle via jump/setpass).</color>")
+        return
+    end if
+    if node.is_binary then
+        print("<color=#FFAA00>" + path + " is a BINARY file - not printing it. (download the bytes with 'get' from a shell handle if you need it.)</color>")
+        return
+    end if
+    content = node.get_content
+    if content == null then content = ""
+    print("<color=#55FFFF>" + fileTargetTag() + ":" + path + "</color>  <color=#888888>(" + content.len + " chars)</color>")
+    CAP = 6000
+    if content.len > CAP then
+        print(content[:CAP])
+        print("<color=#888888>... [truncated - showed " + CAP + " of " + content.len + " chars; 'get' the full file from a shell handle]</color>")
+    else
+        print(content)
+    end if
+end function
+
 // DOWNLOAD a file from the target to our own machine (scp). Needs a SHELL.
 doGet = function(remoteArg, localArg)
     acc = globals.lastAccess
