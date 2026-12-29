@@ -53,7 +53,7 @@
 //
 // =====================================================================
 
-RECOIL_VERSION = "2.30"
+RECOIL_VERSION = "2.31"
 
 // ---------- command-line arguments (handled BEFORE loading libs) ----------
 arg0 = ""
@@ -73,9 +73,14 @@ if arg0 == "-h" or arg0 == "--help" or arg0 == "-help" or arg0 == "help" then
     print("  clean [pubIp] [localIp]        Show + wipe /var/system.log on target.")
     print("  root <pubIp> <localIp>         Escalate to root via root's own SSH.")
     print("  jump <pubIp> <localIp> [user]  Escalate to root ON the victim (local libs).")
+    print("  pivot <pubIp> <localIp> [user] Root the victim from a foothold root shell.")
+    print("  setpass <pubIp> <localIp> [pw] Inject a password into a reset vuln, then log in.")
     print("  nuke <pubIp> <localIp>         Corrupt mission: /boot -> clean -> reboot.")
     print("  term                           Hand yourself an interactive terminal on")
     print("                                 the victim shell ReCoil holds (drops you in).")
+    print("  ls [path]   cd [path]   pwd    Browse the held target's filesystem.")
+    print("  get <remote> [localFolder]     Download a file from the target (scp).")
+    print("  put <local> [remoteFolder]     Upload a file to the target (scp).")
     print("  routes [clear]                 List routes remembered across runs.")
     print("  ports   info   help   clear   exit")
     print("")
@@ -154,6 +159,7 @@ import_code("modules/recoil_jump.src")
 import_code("modules/recoil_nuke.src")
 import_code("modules/recoil_setpass.src")
 import_code("modules/recoil_handoff.src")
+import_code("modules/recoil_files.src")
 
 
 // ---------- command loop ---------------------------------------------
@@ -198,6 +204,10 @@ while true
         print("                                and logs in (capture is unreliable this build)")
         print("  term / terminal / shell      hand yourself an interactive terminal on")
         print("                                the victim shell ReCoil holds (ReCoil exits into it)")
+        print("  ls [path] / cd [path] / pwd  browse the held target's filesystem")
+        print("                                (works on any held handle; no args = current dir)")
+        print("  get <remote> [localFolder]   download a file from the target (scp; needs a shell)")
+        print("  put <local> [remoteFolder]   upload a file to the target (scp; e.g. your kit)")
         print("  routes [clear]                list saved routes (remembered across")
         print("                                runs); 'routes clear yes' empties them")
         print("  creds #N / clean #N / root #N recall saved route N from 'routes'")
@@ -444,6 +454,32 @@ while true
         end if
     else if cmd == "term" or cmd == "terminal" or cmd == "shell" or cmd == "handoff" then
         doHandoff
+    else if cmd == "ls" or cmd == "dir" then
+        p = ""
+        if tok.len >= 2 then p = line[line.indexOf(" ") + 1:].trim
+        doLs(p)
+    else if cmd == "cd" then
+        p = ""
+        if tok.len >= 2 then p = line[line.indexOf(" ") + 1:].trim
+        doCd(p)
+    else if cmd == "pwd" then
+        doPwd
+    else if cmd == "get" or cmd == "download" then
+        if tok.len < 2 then
+            print("usage: get <remotePath> [localFolder]")
+        else
+            lf = ""
+            if tok.len >= 3 then lf = tok[2]
+            doGet(tok[1], lf)
+        end if
+    else if cmd == "put" or cmd == "upload" then
+        if tok.len < 2 then
+            print("usage: put <localPath> [remoteFolder]")
+        else
+            rf = ""
+            if tok.len >= 3 then rf = tok[2]
+            doPut(tok[1], rf)
+        end if
     else if cmd == "routes" then
         sub = ""
         if tok.len >= 2 then sub = tok[1].lower

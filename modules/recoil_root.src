@@ -194,7 +194,7 @@ doPivot = function(pubIp, localIp, wantUser)
     vs = footShell.connect_service(localIp, 22, "root", footPass, "ssh")
     if vs == null then
         print("  <color=#FFAA00>connect_service returned null - SSH(22) is closed on the victim, or the foothold can't route to it.</color>")
-        print("  <color=#888888>Next option is the full metaxploit jump (run metaxploit from inside the LAN) - the next build.</color>")
+        print("  <color=#888888>Next option: run 'jump' - escalate on the victim via its own local libs from inside the LAN.</color>")
         return
     end if
     if typeof(vs) == "string" then
