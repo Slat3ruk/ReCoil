@@ -58,7 +58,7 @@
 //  rights, no shell/SSH needed.
 // =====================================================================
 
-RECOIL_VERSION = "2.10"
+RECOIL_VERSION = "2.11"
 
 // ---------- command-line arguments (handled BEFORE loading libs) ----------
 arg0 = ""
@@ -114,6 +114,8 @@ lastShellIp = ""
 lastAccess = null    // {kind, val, ip} of the last machine we gained access to
 skippedVulns = 0     // count of harmful (firewall/password) vulns left unfired
 DIAG = false         // when true, creds prints what each exploit returns (debug)
+OVERFLOW_BUDGET = 10  // max overflow() calls per creds run (too many destabilises the game)
+overflowBudget = 10  // live counter, reset each getAccess
 
 // ---------- route database (persisted on OUR machine) ----------------
 // Burt wants ReCoil to REMEMBER routes between runs so a machine can be
@@ -430,11 +432,12 @@ scanPairs = function(mlib)
             // a firewall toggle just alters the target). Credential farming
             // never needs them, so leave them out entirely.
             low = seg.lower
-            if low.indexOf("firewall") != null then
-                globals.skippedVulns = globals.skippedVulns + 1
-                continue
-            end if
-            if low.indexOf("password") != null and (low.indexOf("change") != null or low.indexOf("reset") != null or low.indexOf("overwrite") != null or low.indexOf("modify") != null) then
+            // Credential farming READS /etc/passwd through the access we land - it
+            // never needs a vuln that toggles the firewall or writes a password.
+            // Those only alter the victim (a reset even took our bounce IP as the
+            // new password) and waste overflow budget, so skip ANY that mention
+            // firewall or password outright.
+            if low.indexOf("firewall") != null or low.indexOf("password") != null then
                 globals.skippedVulns = globals.skippedVulns + 1
                 continue
             end if
@@ -590,6 +593,10 @@ tryLibForVictim = function(mlib, localIp, mode)
     fileAcc = null
     unver = null       // reads passwd but local_ip didn't match (root on an unverified box)
     for pr in scanPairs(mlib)
+        // STABILITY: firing too many overflows on one machine makes the game kill
+        // the process ("Unstable system"). Stop once the shared budget runs out.
+        if globals.overflowBudget <= 0 then break
+        globals.overflowBudget = globals.overflowBudget - 1
         if mode == "bounce" then
             res = mlib.overflow(pr.addr, pr.zone, localIp)
         else
@@ -604,6 +611,7 @@ tryLibForVictim = function(mlib, localIp, mode)
             if fileAcc == null and canReadPasswdFile(res) then
                 // a file handle has no local_ip, so it can't be machine-verified
                 fileAcc = {"kind": "file", "val": res, "readable": true, "verified": false, "realIp": ""}
+                break   // got a passwd-reading handle - stop firing (don't overload)
             end if
             continue
         end if
@@ -620,6 +628,7 @@ tryLibForVictim = function(mlib, localIp, mode)
             // its users may be the wrong machine's. Record the real IP it reports.
             if verified then return {"kind": rt, "val": res, "readable": true, "verified": true, "realIp": comp.local_ip}
             if unver == null then unver = {"kind": rt, "val": res, "readable": true, "verified": false, "realIp": comp.local_ip}
+            break   // got a passwd-reading handle - stop firing more overflows here
         else
             // a limited (non-reading) handle - only trust it as a fallback when
             // it's the verified machine (an unverified one may be the router).
@@ -645,6 +654,7 @@ end function
 // or {ok:0, msg}.
 getAccess = function(pubIp, localIp)
     globals.skippedVulns = 0
+    globals.overflowBudget = OVERFLOW_BUDGET   // cap total overflows per run (stability)
     router = get_router(pubIp)
     if router == null then return {"ok": 0, "msg": "No route to " + pubIp + "."}
     ports = used_ports(router)
