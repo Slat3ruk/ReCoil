@@ -135,3 +135,72 @@ doSurvey = function(nArg)
     if err != "" then print("  <color=#FFAA00>(couldn't save the exploit-DB: " + err + ")</color>")
     print("  <color=#888888>'exploitdb' shows the catalogue. A sighting becomes a way-in once you actually crack that service+version.</color>")
 end function
+
+// ---------- sysprobe: read a box's LIVE precondition state via netSession ----------
+// Burt's "what a lib requires to be vulnerable" (no root online / guest / port forwards)
+// can be READ as real numbers from the netSession net_use returns - no scraping printed
+// text. These five methods (GreyScript API doc, self:netSession -> number or null):
+//   is_root_active_user  - 1 if a root user is currently active (answers "no root user online")
+//   is_any_active_user   - 1 if ANY user is active
+//   get_num_portforward  - how many ports the router forwards (answers "insufficient port forward")
+//   get_num_users        - user accounts on the system
+//   get_num_conn_gateway - devices using this router as gateway
+// SAFETY: these are intrinsic methods - we can't hasIndex-check them (the local_ip trap),
+// so if a name changed on this build the call THROWS and stops the program. We print the
+// method name BEFORE each call, so a crash tells us exactly which name is wrong - and this
+// is a STANDALONE diagnostic, so it never risks the creds/jump core. Once Burt confirms
+// these print clean in-game, the next version wires them into the exploit-DB as real
+// precondition fields + a live "not yet - needs a root online" pre-fire check.
+sysNum = function(v)
+    if v == null then return "null (invalid session / not available)"
+    return "" + v
+end function
+
+sysProbeSession = function(label, sess)
+    if sess == null then
+        print("  <color=#FFAA00>" + label + ": net_use returned null - no session to read here.</color>")
+        return
+    end if
+    print("  <color=#55FFFF>" + label + "</color> - querying netSession methods (name printed before each call; a stop = that name is wrong on this build):")
+    print("    trying is_root_active_user ...")
+    r1 = sess.is_root_active_user
+    print("      is_root_active_user  = " + sysNum(r1) + "   (1 = a root user is active)")
+    print("    trying is_any_active_user ...")
+    r2 = sess.is_any_active_user
+    print("      is_any_active_user   = " + sysNum(r2) + "   (1 = some user is active)")
+    print("    trying get_num_portforward ...")
+    r3 = sess.get_num_portforward
+    print("      get_num_portforward  = " + sysNum(r3) + "   (ports the router forwards)")
+    print("    trying get_num_users ...")
+    r4 = sess.get_num_users
+    print("      get_num_users        = " + sysNum(r4) + "   (user accounts on the system)")
+    print("    trying get_num_conn_gateway ...")
+    r5 = sess.get_num_conn_gateway
+    print("      get_num_conn_gateway = " + sysNum(r5) + "   (devices using this as gateway)")
+end function
+
+doSysProbe = function(pubIp, localIp)
+    tgt = pubIp
+    if localIp != "" then tgt = localIp + " behind " + pubIp
+    print("<color=#55FFFF>ReCoil sysprobe @ " + tgt + "</color>  (reading live precondition state - the real 'what does this lib need' data)")
+    // kernel/router session - works without a forwarded port
+    sysProbeSession("router/kernel session  net_use(" + pubIp + ", 0)", metax.net_use(pubIp, 0))
+    // if a port forwards to the victim, read that session too (closer to the victim box)
+    if localIp != "" then
+        router = get_router(pubIp)
+        if router != null then
+            ups = used_ports(router)
+            if ups != null and typeof(ups) == "list" then
+                for p in ups
+                    lan = p.get_lan_ip
+                    if lan == localIp then
+                        np = port_number(p)
+                        sysProbeSession("forwarded-port session  net_use(" + pubIp + ", " + np + ")", metax.net_use(pubIp, np))
+                        break
+                    end if
+                end for
+            end if
+        end if
+    end if
+    print("  <color=#888888>These are the gates behind Burt's 'no root user online' / 'insufficient port forward'. If they printed clean, I'll wire them into the exploit-DB as real precondition fields next.</color>")
+end function

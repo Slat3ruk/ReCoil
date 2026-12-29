@@ -53,7 +53,7 @@
 //
 // =====================================================================
 
-RECOIL_VERSION = "2.53"
+RECOIL_VERSION = "2.54"
 
 // ---------- command-line arguments (handled BEFORE loading libs) ----------
 arg0 = ""
@@ -93,6 +93,7 @@ if arg0 == "-h" or arg0 == "--help" or arg0 == "-help" or arg0 == "help" then
     print("                                 way in, falls back to a full probe if it changed.")
     print("  exploitdb [clear]              Learned way-ins by service+version (also edb).")
     print("  survey <N>                     Recon N random public boxes -> fill the DB (recon only).")
+    print("  sysprobe <pub> [local]         Read a box's live gates: root active? port forwards? (netSession).")
     print("  ports   info   help   clear   exit")
     print("")
     print("A context line (route + access level) shows above every prompt.")
@@ -249,6 +250,8 @@ while true
         print("                                the cracker swaps to a known lib+mode first")
         print("  survey <N> (scan random <N>)  recon N random public boxes: enumerate services+")
         print("                                versions + vuln requirements into the DB (recon only)")
+        print("  sysprobe <pub> [local]        read a box's live precondition gates (root active?,")
+        print("                                port forwards, user count) via netSession")
         print("  creds #N / clean #N / root #N recall saved route N from 'routes'")
         print("  ports                         reprint last scan")
         print("  info                current target / last shell")
@@ -264,6 +267,23 @@ while true
         rn = ""
         if tok.len >= 2 then rn = tok[1]
         doSurvey(rn)
+    else if cmd == "sysprobe" or cmd == "sysp" then
+        if tok.len < 2 then
+            print("usage: sysprobe <pubIp> [localIp]   (reads a box's live precondition state: root active? port forwards? - via netSession)")
+        else
+            spub = tok[1]
+            slip = ""
+            if tok.len >= 3 and is_valid_ip(tok[2]) == 1 then slip = tok[2]
+            if slip == "" and is_valid_ip(spub) == 1 then
+                rp = resolvePubFor(spub)
+                if rp != "" then
+                    slip = spub
+                    spub = rp
+                    print("<color=#888888>using route " + spub + " -> " + slip + " (you gave only the victim IP).</color>")
+                end if
+            end if
+            doSysProbe(spub, slip)
+        end if
     else if cmd == "scan" then
         if tok.len < 2 then
             print("usage: scan <ip>   (or 'scan random <N>' / 'survey <N>' to recon random boxes)")
