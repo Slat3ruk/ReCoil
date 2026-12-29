@@ -103,3 +103,33 @@ recoilHeader = function()
     if globals.lastAccess isa map and globals.lastAccess.hasIndex("kind") then kind = " " + globals.lastAccess.kind
     return "<color=#55FFFF>[route]</color> " + route + " -> " + heldIp + "  <color=" + pcol + ">" + priv + "</color>" + "<color=#888888>" + kind + "</color>" + whereTxt
 end function
+
+// ---------- shell-less victim state (v2.55) ----------
+// SOME victims expose NO shell by any lever we have - every vuln returns a computer or
+// file handle, never a shell (no SSH/FTP shell service). For a CREDENTIALS job that is
+// fine (the computer reads /etc/passwd). But a shell-only step (term handoff / record
+// edit / root-via-SSH) genuinely cannot run there. jump/root/pivot set this flag when a
+// full shell search comes up empty, so term/root/pivot say so honestly instead of
+// telling the player to re-run the exact commands that just failed. Cleared the moment a
+// shell IS landed on that IP (in case a box changes).
+markShellless = function(ip)
+    if ip == null or ip == "" then return
+    globals.shellless[ip] = true
+end function
+clearShellless = function(ip)
+    if ip == null or ip == "" then return
+    if globals.shellless.hasIndex(ip) then globals.shellless.remove(ip)
+end function
+isShellless = function(ip)
+    if ip == null or ip == "" then return false
+    return globals.shellless.hasIndex(ip)
+end function
+// Does a held access handle currently read /etc/passwd? (a creds job is already done.)
+handleReadsPasswd = function(acc)
+    if acc == null or not (acc isa map) then return false
+    if not acc.hasIndex("kind") then return false
+    if acc.kind == "file" then return canReadPasswdFile(acc.val)
+    c = accessComputer(acc)
+    if c == null then return false
+    return canReadPasswd(c)
+end function

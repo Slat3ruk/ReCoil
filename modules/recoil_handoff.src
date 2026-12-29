@@ -23,6 +23,17 @@ doHandoff = function()
     kind = "?"
     if acc isa map and acc.hasIndex("kind") then kind = acc.kind
     if kind != "shell" then
+        // HONEST shell-less state (v2.55): if a full shell search already came up empty on
+        // this box, don't tell the player to re-run the commands that just failed.
+        if isShellless(ip) then
+            print("<color=#FFAA00>" + ip + " exposes no shell by any lever we have - every vuln here returns a computer/file, so the game's terminal handoff can't run on it.</color>")
+            if handleReadsPasswd(acc) then
+                print("  <color=#888888>but ReCoil holds a passwd-reading handle here - if this is a credentials job you're done: run 'creds " + ip + "' for the logins. No shell is needed.</color>")
+            else
+                print("  <color=#888888>a shell-only step (term / record edit) can't be done on this box through these levers.</color>")
+            end if
+            return false
+        end if
         print("<color=#FFAA00>the handle on " + ip + " is a '" + kind + "' handle, not a shell.</color>")
         print("  the game's terminal handoff (start_terminal) needs a shell object.")
         print("  run  jump " + ip + "  (or root/pivot) to land a shell there, then  term  again.")

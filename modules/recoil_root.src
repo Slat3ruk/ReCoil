@@ -87,6 +87,13 @@ doRoot = function(pubIp, localIp)
     tgt = localIp
     if tgt == "" then tgt = pubIp
     print("<color=#55FFFF>ReCoil root @ " + tgt + "</color>  (escalate via root's own SSH)")
+    // FAST-FAIL (v2.55): if a full shell search already came up empty here, don't re-sweep
+    // all 29 vulns to rediscover there's no shell - root-via-SSH needs one to connect from.
+    if isShellless(tgt) then
+        print("  <color=#FFAA00>" + tgt + " exposes no shell by any lever we have - root-via-SSH needs a shell to connect from, so it can't run here.</color>")
+        print("  <color=#888888>(for a credentials job you don't need root - use the logins 'creds' read.)</color>")
+        return
+    end if
     // 1) root's password
     rootPass = rootPasswordFor(pubIp, localIp)
     if rootPass == "" then
@@ -98,10 +105,12 @@ doRoot = function(pubIp, localIp)
     print("  getting a shell on " + tgt + " to connect from ...")
     vsh = getVictimShell(pubIp, localIp)
     if vsh == null then
+        markShellless(tgt)
         print("  <color=#FFAA00>Couldn't get a SHELL on the victim - every vuln here returned a computer, not a shell.</color>")
-        print("  <color=#888888>connect_service is a shell method, so root-via-SSH needs one. This is the key in-game unknown; noted.</color>")
+        print("  <color=#888888>connect_service is a shell method, so root-via-SSH needs one. Noting this box as shell-less (future root/term fast-fail instead of re-sweeping).</color>")
         return
     end if
+    clearShellless(tgt)
     print("  <color=#55FF55>got a shell.</color>")
     // 3) open a root SSH session on the victim's own local IP
     sshIp = localIp
@@ -146,6 +155,11 @@ doPivot = function(pubIp, localIp, wantUser)
     tgt = localIp
     if tgt == "" then tgt = pubIp
     print("<color=#55FFFF>ReCoil pivot @ " + tgt + "</color>  (root the victim from a foothold root shell)")
+    if isShellless(tgt) and (lastShell == null) then
+        print("  <color=#FFAA00>" + tgt + " exposes no shell by any lever we have - there's no victim shell to root, so pivot can't run here.</color>")
+        print("  <color=#888888>(for a credentials job you don't need root - use the logins 'creds' read.)</color>")
+        return
+    end if
     // 1) a root shell to pivot FROM - reuse the one creds already landed if we can.
     footShell = null
     if lastShell != null then
@@ -161,11 +175,14 @@ doPivot = function(pubIp, localIp, wantUser)
         if acc.ok == 1 and acc.readable and acc.kind == "shell" then
             footShell = acc.val
         else if acc.ok == 1 and acc.readable and acc.kind == "computer" then
+            markShellless(tgt)
             print("  <color=#FFAA00>the readable access is a computer, not a shell - connect_service needs a shell, so this route can't run.</color>")
+            print("  <color=#888888>(noting " + tgt + " as shell-less; if this is a creds job you already have the logins.)</color>")
             return
         end if
     end if
     if footShell == null then
+        markShellless(tgt)
         print("  <color=#FF5555>No root shell to pivot from. Run 'creds " + pubIp + " " + localIp + "' first.</color>")
         return
     end if

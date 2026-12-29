@@ -53,7 +53,7 @@
 //
 // =====================================================================
 
-RECOIL_VERSION = "2.54"
+RECOIL_VERSION = "2.55"
 
 // ---------- command-line arguments (handled BEFORE loading libs) ----------
 arg0 = ""
@@ -145,6 +145,7 @@ pivotHold = null     // {shell, ip} of the intermediate pivot a successful multi
 winLever = null      // {mode, port, zone, arg} of the exploit path that last got us IN (cached per route so 'go' replays it)
 winZone = ""         // the vuln label of the winning overflow (a hint - tryLibForVictim/argProbe set it on a readable find)
 edbFireSvc = null    // {service, version} of the lib a fire is for right now - set before an overflow so a string result teaches the exploit-DB which lib@version the gating precondition belongs to; null = don't attribute
+shellless = {}       // victim IPs a full shell search came up empty on (every lever returned a computer/file) - term/root/pivot report this honestly instead of looping; cleared when a shell is landed
 ARG_BUDGET = 16      // cap on overflows the optArg route-in probe may fire
 SETPASS_DEFAULT = "Recoil2026" // hardcoded alphanumeric password the reset injects (<=15 chars); overridable
 SETPASS_BUDGET = 14  // cap on overflows the password-reset lever may fire
