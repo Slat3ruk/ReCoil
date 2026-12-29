@@ -53,7 +53,7 @@
 //
 // =====================================================================
 
-RECOIL_VERSION = "2.36"
+RECOIL_VERSION = "2.37"
 
 // ---------- command-line arguments (handled BEFORE loading libs) ----------
 arg0 = ""
@@ -84,6 +84,8 @@ if arg0 == "-h" or arg0 == "--help" or arg0 == "-help" or arg0 == "help" then
     print("  intel <pubIp> <localIp>        Collate a recon report (host, access, ports,")
     print("                                 users+passwords) -> file + live window.")
     print("  routes [clear]                 List routes remembered across runs.")
+    print("  go <#N>                        Re-enter a saved target - replays the cached")
+    print("                                 way in, falls back to a full probe if it changed.")
     print("  ports   info   help   clear   exit")
     print("")
     print("A context line (route + access level) shows above every prompt.")
@@ -168,8 +170,7 @@ import_code("modules/recoil_setpass.src")
 import_code("modules/recoil_handoff.src")
 import_code("modules/recoil_files.src")
 import_code("modules/recoil_intel.src")
-// recoil_resume.src (the `go` route-cache/resume command) is written but held out of
-// this build - wired in the next version (coordinator sequenced the multi-hop pivot first).
+import_code("modules/recoil_resume.src")
 
 
 // ---------- command loop ---------------------------------------------
@@ -223,6 +224,8 @@ while true
         print("                                intel on the held target; auto-appends after creds/jump/setpass)")
         print("  routes [clear]                list saved routes (remembered across")
         print("                                runs); 'routes clear yes' empties them")
+        print("  go <#N>                       re-enter a saved target: replay the cached")
+        print("                                way in (falls back to a full probe if it changed)")
         print("  creds #N / clean #N / root #N recall saved route N from 'routes'")
         print("  ports                         reprint last scan")
         print("  info                current target / last shell")
@@ -532,6 +535,36 @@ while true
         arg2 = ""
         if tok.len >= 3 then arg2 = tok[2].lower
         doRoutes(sub, arg2)
+    else if cmd == "go" or cmd == "resume" then
+        if tok.len < 2 then
+            print("usage: go <#N>   (re-enter a saved route; also go <pubIp> <localIp>)")
+        else
+            ridx = asRouteIndex(tok[1])
+            if ridx > 0 then
+                r = routeByIndex(ridx)
+                if r == null then
+                    print("<color=#FF5555>no route #" + ridx + " - type 'routes' to see them.</color>")
+                else
+                    print("<color=#888888>route #" + ridx + ": " + r.pub + " -> " + r.local + "</color>")
+                    doGo(r.pub, r.local)
+                    refreshStatus(r.pub, r.local)
+                end if
+            else
+                gpub = tok[1]
+                glip = ""
+                if tok.len >= 3 and is_valid_ip(tok[2]) == 1 then glip = tok[2]
+                // `go <localIp>` (one IP) - resolve the public IP from a saved route.
+                if glip == "" and is_valid_ip(gpub) == 1 then
+                    rp = resolvePubFor(gpub)
+                    if rp != "" then
+                        glip = gpub
+                        gpub = rp
+                    end if
+                end if
+                doGo(gpub, glip)
+                refreshStatus(gpub, glip)
+            end if
+        end if
     else if cmd == "info" then
         if targetIp == "" then
             print("target: (none)")
