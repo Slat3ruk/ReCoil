@@ -515,3 +515,99 @@ doLaunch = function(arg)
         print("  <color=#FFAA00>launch returned " + res + " (0 = failed, or it was on a 2s cooldown). Try 'term' to run it from a shell on the target.</color>")
     end if
 end function
+
+// ---------- fetch a remote file to our PC (any handle) -----------------------
+// `fetch <pub> <local> <path>` (or `fetch <path>` on the held target): gain access if
+// needed, READ the file's content by path (accFile - works on a COMPUTER handle too,
+// not just a shell like get/put's scp), and WRITE it to our PC under home_dir. For a
+// BINARY file (content can't be read as text) it falls back to scp via a held shell.
+// File-retrieval mission in one command. ACCESS/READ + write-to-our-own-PC only.
+
+writeLocalFile = function(path, body)
+    f = comp.File(path)
+    if f == null then
+        slash = path.lastIndexOf("/")
+        folder = path[:slash]
+        if folder == "" then folder = "/"
+        fname = path[slash + 1:]
+        comp.touch(folder, fname)
+        f = comp.File(path)
+    end if
+    if f == null then return "couldn't create " + path
+    res = f.set_content(body)
+    if typeof(res) == "string" and res.len > 0 then return res
+    return ""
+end function
+
+doFetch = function(pub, local, pathArg)
+    if pathArg == null or pathArg.trim == "" then
+        print("<color=#FFAA00>usage: fetch <pub> <local> <path>   (gain access + download a file to your PC); or fetch <path> on the held target</color>")
+        return
+    end if
+    shownIp = local
+    if shownIp == "" then shownIp = pub
+    acc = globals.lastAccess
+    // (re)gain access when a target is named and we don't already hold it
+    needAccess = true
+    if acc != null and acc isa map and acc.hasIndex("ip") and (pub == "" or acc.ip == shownIp) then needAccess = false
+    if pub != "" and needAccess then
+        print("<color=#55FFFF>ReCoil fetch - gaining access to " + shownIp + " ...</color>")
+        res = getAccess(pub, local)
+        if res.ok == 0 then
+            print("  <color=#FF5555>" + res.msg + "</color>")
+            print("  <color=#888888>for a deeper target, run 'creds " + pub + " " + local + "' first (it does the multi-hop), then 'fetch " + pathArg.trim + "'.</color>")
+            return
+        end if
+        globals.lastAccess = {"kind": res.kind, "val": res.val, "ip": shownIp}
+        if res.kind == "shell" then
+            globals.lastShell = res.val
+            globals.lastShellIp = shownIp
+        end if
+        acc = globals.lastAccess
+    end if
+    if acc == null then
+        print("<color=#FF5555>no target held - use 'fetch <pub> <local> <path>', or creds/jump first then 'fetch <path>'.</color>")
+        return
+    end if
+    rpath = filePathResolve(pathArg.trim)
+    node = accFile(acc, rpath)
+    if node == null or not (node isa map) then
+        print("  <color=#FFAA00>can't open " + rpath + " on " + fileTargetTag() + ".</color>")
+        return
+    end if
+    if node.is_folder then
+        print("  <color=#FFAA00>" + rpath + " is a folder - give a file path (use 'ls'/'browse' to find one).</color>")
+        return
+    end if
+    if node.has_permission("r") != 1 then
+        print("  <color=#FFAA00>no read permission on " + rpath + " - escalate with jump/root, then fetch.</color>")
+        return
+    end if
+    if node.is_binary then
+        print("  <color=#FFAA00>" + rpath + " is a BINARY file - a content read can't copy it as text.</color>")
+        sh = null
+        if globals.lastShell != null and globals.lastShellIp == acc.ip then sh = globals.lastShell
+        if sh == null and acc.kind == "shell" then sh = acc.val
+        if sh != null then
+            print("  <color=#888888>downloading it with get (scp) via the held shell instead ...</color>")
+            doGet(rpath, home_dir)
+        else
+            print("  <color=#888888>no shell on the target for scp - get a shell with jump/root, then 'get " + rpath + "'.</color>")
+        end if
+        return
+    end if
+    content = node.get_content
+    if content == null then content = ""
+    base = rpath
+    slash = rpath.lastIndexOf("/")
+    if slash != null then base = rpath[slash + 1:]
+    if base == "" then base = "fetched.txt"
+    outPath = home_dir + "/" + base
+    err = writeLocalFile(outPath, content)
+    if err != "" then
+        print("  <color=#FF5555>couldn't save to " + outPath + ": " + err + "</color>")
+        return
+    end if
+    print("  <color=#55FF55>fetched " + fileTargetTag() + ":" + rpath + " -> " + outPath + " (" + content.len + " chars).</color>")
+    print("  <color=#888888>open it in your in-game editor/FileExplorer, or reply the mission with it.</color>")
+end function
