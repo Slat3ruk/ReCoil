@@ -21,8 +21,50 @@ decLogins = function(s)
     return out
 end function
 
+// Replace the field/record separators (: , tab newline) with _ so a service or
+// version string can't corrupt the ports field's own encoding.
+sanTok = function(s)
+    if s == null then return ""
+    out = ""
+    for ch in s
+        if ch == ":" or ch == "," or ch == char(9) or ch == char(10) then
+            out = out + "_"
+        else
+            out = out + ch
+        end if
+    end for
+    return out
+end function
+
+// Ports persist in the vault so intel shows them even with no live session. Each
+// port = num:service:version, joined by commas. State is implied open (these are
+// the forwarded/known ports creds discovered).
+encPorts = function(ports)
+    if ports == null then return ""
+    parts = []
+    for p in ports
+        parts.push(sanTok("" + p.num) + ":" + sanTok(p.service) + ":" + sanTok(p.version))
+    end for
+    return parts.join(",")
+end function
+
+decPorts = function(s)
+    out = []
+    if s == "" then return out
+    for seg in s.split(",")
+        if seg == "" then continue
+        f = seg.split(":")
+        svc = ""
+        ver = ""
+        if f.len > 1 then svc = f[1]
+        if f.len > 2 then ver = f[2]
+        out.push({"num": f[0], "service": svc, "version": ver, "closed": false})
+    end for
+    return out
+end function
+
 blankRoute = function(pub, local)
-    return {"pub": pub, "local": local, "via": "", "logins": [], "logState": "unknown", "type": "creds", "mailId": "", "client": "", "wantUser": "", "answered": "0"}
+    return {"pub": pub, "local": local, "via": "", "logins": [], "logState": "unknown", "type": "creds", "mailId": "", "client": "", "wantUser": "", "answered": "0", "ports": []}
 end function
 
 loadRoutes = function()
@@ -35,10 +77,10 @@ loadRoutes = function()
     for line in content.split(char(10))
         if line == "" then continue
         col = line.split(char(9))
-        while col.len < 10
+        while col.len < 11
             col.push("")
         end while
-        r = {"pub": col[0], "local": col[1], "via": col[2], "logins": decLogins(col[3]), "logState": col[4], "type": col[5], "mailId": col[6], "client": col[7], "wantUser": col[8], "answered": col[9]}
+        r = {"pub": col[0], "local": col[1], "via": col[2], "logins": decLogins(col[3]), "logState": col[4], "type": col[5], "mailId": col[6], "client": col[7], "wantUser": col[8], "answered": col[9], "ports": decPorts(col[10])}
         if r.logState == "" then r.logState = "unknown"
         if r.type == "" then r.type = "creds"
         out.push(r)
@@ -49,7 +91,9 @@ end function
 saveRoutes = function(routes)
     lines = []
     for r in routes
-        row = [r.pub, r.local, r.via, encLogins(r.logins), r.logState, r.type, r.mailId, r.client, r.wantUser, r.answered]
+        rPorts = []
+        if r.hasIndex("ports") then rPorts = r.ports
+        row = [r.pub, r.local, r.via, encLogins(r.logins), r.logState, r.type, r.mailId, r.client, r.wantUser, r.answered, encPorts(rPorts)]
         lines.push(row.join(char(9)))
     end for
     body = lines.join(char(10))
@@ -88,7 +132,9 @@ upsertRoute = function(pub, local, via, logins, logState, extra)
     if via != "" then found.via = via
     if logins != null and logins.len > 0 then found.logins = logins
     if logState != "" then found.logState = logState
+    if not found.hasIndex("ports") then found.ports = []
     if extra != null then
+        if extra.hasIndex("ports") and extra.ports != null and extra.ports.len > 0 then found.ports = extra.ports
         if extra.hasIndex("type") and extra.type != "" then found.type = extra.type
         if extra.hasIndex("mailId") and extra.mailId != "" then found.mailId = extra.mailId
         if extra.hasIndex("client") and extra.client != "" then found.client = extra.client

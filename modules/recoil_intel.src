@@ -34,6 +34,14 @@ intelSource = function(rec)
     return "no saved route and no live session - run creds/jump/setpass on this target first"
 end function
 
+// Access line: a live handle (kind/priv) if held; else, when hydrating from the
+// vault, make clear it's a saved-route snapshot, not a live session.
+accessLabel = function(rec)
+    if rec.handle != "" then return rec.handle + " / " + rec.priv
+    if rec.sawRoute then return "saved route - not live (re-run creds to hold it)"
+    return "(not currently held)"
+end function
+
 // "user : pass" lines (pass blank = not deciphered)
 loginsText = function(logins)
     if logins == null or logins.len == 0 then return "(none recovered yet)"
@@ -102,10 +110,17 @@ buildIntel = function(pub, local)
             if nm != null then rec.host = nm
         end if
     end if
-    // scanned ports, if the last scan was this target
+    // ports: a live scan of THIS target wins (richest); else the forwarded/known
+    // ports creds recorded into the route (so a fresh-terminal report still shows
+    // them instead of "no scan recorded").
     if globals.targetIp == rec.local or globals.targetIp == rec.pub then
         for row in globals.scanRows
             rec.ports.push(row)
+        end for
+    end if
+    if rec.ports.len == 0 and r != null and r.hasIndex("ports") then
+        for p in r.ports
+            rec.ports.push(p)
         end for
     end if
     return rec
@@ -119,9 +134,7 @@ intelText = function(rec)
     L.push("target : " + rec.pub + " -> " + rec.local)
     L.push("source : " + intelSource(rec))
     L.push("host   : " + orUnknown(rec.host))
-    accl = "(not currently held)"
-    if rec.handle != "" then accl = rec.handle + " / " + rec.priv
-    L.push("access : " + accl)
+    L.push("access : " + accessLabel(rec))
     L.push("way in : " + viaOrUnknown(rec.via))
     L.push("log    : " + rec.logState)
     L.push("ports  :")
@@ -191,9 +204,7 @@ showIntelWindow = function(rec)
     wait(0.15)
     win.add_label("host", "host: " + orUnknown(rec.host))
     wait(0.15)
-    accl = "access: (not currently held)"
-    if rec.handle != "" then accl = "access: " + rec.handle + " / " + rec.priv
-    win.add_label("acc", accl)
+    win.add_label("acc", "access: " + accessLabel(rec))
     wait(0.15)
     win.add_label("via", "way in: " + viaOrUnknown(rec.via))
     wait(0.15)
@@ -231,11 +242,9 @@ doIntel = function(pub, local)
         return
     end if
     rec = buildIntel(pub, local)
-    accl = "(not held)"
-    if rec.handle != "" then accl = rec.handle + "/" + rec.priv
     print("<color=#55FFFF>intel " + rec.pub + " -> " + rec.local + "</color>")
     print("  <color=#888888>source: " + intelSource(rec) + "</color>")
-    print("  access: " + accl + "   way in: " + viaOrUnknown(rec.via) + "   log: " + rec.logState)
+    print("  access: " + accessLabel(rec) + "   way in: " + viaOrUnknown(rec.via) + "   log: " + rec.logState)
     print("  " + rec.logins.len + " login(s) recovered, " + rec.ports.len + " port(s) scanned")
     err = writeIntel(rec)
     if err == "" then

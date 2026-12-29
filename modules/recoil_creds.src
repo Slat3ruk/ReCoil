@@ -90,6 +90,15 @@ doCreds = function(pubIp, localIp, wantUser)
     end if
     shownIp = localIp
     if shownIp == "" then shownIp = pubIp
+    // Capture the forwarded/known ports getAccess discovered, so they persist to the
+    // route and intel can show them (instead of "no scan recorded") even with no live
+    // session. Keep the victim's own forwarded ports (or all, when no localIp).
+    credPortRows = []
+    for p in globals.credPorts
+        if localIp == "" or p.lanip == shownIp or p.lanip == null then
+            credPortRows.push({"num": p.num, "service": p.service, "version": p.version, "closed": false})
+        end if
+    end for
     // Always keep the handle so 'clean' / escalation can reuse it, even if it
     // can't read passwd. A "file" access is a privileged file handle (no
     // computer object) - we read/write by navigating from it.
@@ -148,7 +157,7 @@ doCreds = function(pubIp, localIp, wantUser)
         print("  <color=#888888>The access is held: try 'clean' here, or the priv-esc step when it lands.</color>")
         // Still remember the route (we got in; a log entry likely exists) so it
         // can be revisited for cleaning / escalation later.
-        upsertRoute(pubIp, shownIp, via, [], "needs_clean", {"type": "creds", "wantUser": wantUser})
+        upsertRoute(pubIp, shownIp, via, [], "needs_clean", {"type": "creds", "wantUser": wantUser, "ports": credPortRows})
         return
     end if
     pf = accFile(acc, "/etc/passwd")
@@ -226,13 +235,18 @@ doCreds = function(pubIp, localIp, wantUser)
     end if
     // Remember the route with its cracked logins so the machine can be
     // revisited (to clean the log) without re-cracking from scratch.
-    upsertRoute(pubIp, shownIp, via, creds, "needs_clean", {"type": "creds", "wantUser": wantUser})
+    upsertRoute(pubIp, shownIp, via, creds, "needs_clean", {"type": "creds", "wantUser": wantUser, "ports": credPortRows})
     showCredsWindow(shownIp, creds, suggest, wantUser)
     // auto-clean: wipe the victim's log as we go, but ONLY on a VERIFIED handle on
     // the victim itself - never touch a foothold's log on an unverified landing.
-    if verified and lastAccess != null then
+    // Use the STRONGEST handle held on the victim (a root passwd-reading handle from
+    // the optArg route-in has more write power than a guest shell kept for `term`).
+    ch = cleanHandleFor(shownIp)
+    if verified and ch.acc != null then
+        cleanAcc = ch.acc
+        if cleanAcc != globals.lastAccess then print("  <color=#888888>auto-clean: using the " + resolvePriv(cleanAcc) + " " + cleanAcc.kind + " handle (more write power than the shell held for term) ...</color>")
         print("  <color=#888888>auto-clean: wiping " + shownIp + "'s log ...</color>")
-        cstate = cleanMachine(lastAccess, shownIp)
+        cstate = cleanMachine(cleanAcc, shownIp)
         updateRouteLog(shownIp, cstate)
         if cstate == "cleaned" or cstate == "empty" then
             print("  <color=#55FF55>log clean.</color>")
