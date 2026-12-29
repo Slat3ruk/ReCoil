@@ -72,6 +72,33 @@ credsUseVictimRead = function(acc, shownIp)
     return {"ok": 1, "kind": vr.kind, "val": vr.val, "readable": true, "verified": true, "realIp": shownIp, "via": "optArg route-in"}
 end function
 
+// If ReCoil is ALREADY holding a passwd-reading handle on this victim (an optArg route-in
+// from a prior jump/creds left a reads_passwd computer/file in victimRead or lastAccess),
+// reuse it to read /etc/passwd - instead of re-probing or dead-ending "No route" when the
+// user re-runs creds on a box they just cracked. Returns a getAccess-shaped readable acc,
+// or null (then creds proceeds to the cache/full sweep as usual).
+credsHeldReadable = function(shownIp)
+    for h in [globals.victimRead, globals.lastAccess]
+        if h == null or not (h isa map) then continue
+        if not h.hasIndex("ip") or h.ip != shownIp then continue
+        canRead = false
+        verified = false
+        if h.kind == "file" then
+            canRead = canReadPasswdFile(h.val)
+        else
+            hc = accessComputer(h)
+            if hc != null then
+                canRead = canReadPasswd(hc)
+                if hc.local_ip == shownIp then verified = true
+            end if
+        end if
+        if not canRead then continue
+        print("  <color=#55FF55>reusing the passwd-reading " + h.kind + " handle already held on " + shownIp + " (no re-probe).</color>")
+        return {"ok": 1, "kind": h.kind, "val": h.val, "readable": true, "verified": verified, "realIp": shownIp, "via": "held handle"}
+    end for
+    return null
+end function
+
 doCreds = function(pubIp, localIp, wantUser)
     if crypto == null then
         print("<color=#FF5555>crypto.so not loaded - can't decipher. Install it first.</color>")
@@ -86,7 +113,10 @@ doCreds = function(pubIp, localIp, wantUser)
     // replay the saved winning lever FIRST and skip the full direct+bounce sweep when
     // it still reads passwd. Only falls through to the full getAccess when there's no
     // cached lever or the replay doesn't re-establish a passwd read.
-    acc = credsCachedAccess(pubIp, shownIp)
+    // Reuse a passwd-reading handle we're already holding on this victim (kills the
+    // term->root->creds->"No route"->pivot dead-end loop when a handle is already held).
+    acc = credsHeldReadable(shownIp)
+    if acc == null then acc = credsCachedAccess(pubIp, shownIp)
     if acc == null then acc = getAccess(pubIp, localIp)
     if acc.ok == 0 then
         print("  <color=#FF5555>" + acc.msg + "</color>")
