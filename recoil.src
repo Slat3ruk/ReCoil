@@ -53,7 +53,7 @@
 //
 // =====================================================================
 
-RECOIL_VERSION = "2.35"
+RECOIL_VERSION = "2.36"
 
 // ---------- command-line arguments (handled BEFORE loading libs) ----------
 arg0 = ""
@@ -130,6 +130,9 @@ OVERFLOW_BUDGET = 10  // max overflow() calls per creds run (too many destabilis
 overflowBudget = 10  // live counter, reset each getAccess
 firedNums = {}       // zones whose overflow returned a NUMBER (firewall/password-reset) - skip re-firing within a run
 lastMetaInside = null // a metaxploit lib anchored on the foothold (inside-LAN vantage), kept for the optArg probe
+pivotShell = null    // an intermediate SHELL on the victim's own subnet, captured by argProbe - anchor metax on it to reach a victim one hop deeper (multi-hop)
+winLever = null      // {mode, port, zone, arg} of the exploit path that last got us IN (cached per route so 'go' replays it)
+winZone = ""         // the vuln label of the winning overflow (a hint - tryLibForVictim/argProbe set it on a readable find)
 ARG_BUDGET = 16      // cap on overflows the optArg route-in probe may fire
 SETPASS_DEFAULT = "Recoil2026" // hardcoded alphanumeric password the reset injects (<=15 chars); overridable
 SETPASS_BUDGET = 14  // cap on overflows the password-reset lever may fire
@@ -165,6 +168,8 @@ import_code("modules/recoil_setpass.src")
 import_code("modules/recoil_handoff.src")
 import_code("modules/recoil_files.src")
 import_code("modules/recoil_intel.src")
+// recoil_resume.src (the `go` route-cache/resume command) is written but held out of
+// this build - wired in the next version (coordinator sequenced the multi-hop pivot first).
 
 
 // ---------- command loop ---------------------------------------------

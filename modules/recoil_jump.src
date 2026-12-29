@@ -18,6 +18,21 @@ soName = function(f)
     return f.name
 end function
 
+// Parse the lib-src tag argProbe records ("inside:22", "svc:22", "foothold:22",
+// "router/bounce") into a net_use port number (0 = kernel router). Used by the
+// winning-lever cache and the resume module.
+portFromSrc = function(src)
+    if src == null or src == "" then return 0
+    ci = src.indexOf(":")
+    if ci == null then return 0
+    tail = src[ci + 1:]
+    if tail == "" then return 0
+    for ch in tail
+        if ch < "0" or ch > "9" then return 0
+    end for
+    return tail.to_int
+end function
+
 // format a scp/build/launch return (null/number/string) for reporting
 jumpResStr = function(res)
     if res == null then return "(null/failed)"
@@ -679,7 +694,8 @@ end function
 // and REPORT what each returns - a shell/computer/file here is a way into a victim
 // that exposes no shell. Report-first: stashes the best handle in lastAccess so
 // creds/nuke can reuse it, but does not auto-complete the mission.
-argProbe = function(pubIp, localIp)
+argProbe = function(pubIp, localIp, insideOnly)
+    if insideOnly == null then insideOnly = false
     if localIp == "" then
         print("  <color=#888888>  optArg probe needs the victim's LAN IP - skipped (none given).</color>")
         return null
@@ -696,17 +712,22 @@ argProbe = function(pubIp, localIp)
             if s != null and s.dump_lib != null then libs.push({"m": s.dump_lib, "src": "inside:" + num})
         end for
     end if
-    router = get_router(pubIp)
-    if router != null then
-        s0 = metax.net_use(pubIp, 0)
-        if s0 != null and s0.dump_lib != null then libs.push({"m": s0.dump_lib, "src": "router/bounce"})
-        ports = used_ports(router)
-        if ports != null and typeof(ports) == "list" then
-            for p in ports
-                if p.is_closed then continue
-                s = metax.net_use(pubIp, port_number(p))
-                if s != null and s.dump_lib != null then libs.push({"m": s.dump_lib, "src": "svc:" + port_number(p)})
-            end for
+    // On a CHAINED (inside-only) pass we scan ONLY the victim's own libs from the
+    // intermediate anchor - skip the public router/forwarded libs, which just re-land
+    // the foothold's own subnet and waste the overflow budget.
+    if not insideOnly then
+        router = get_router(pubIp)
+        if router != null then
+            s0 = metax.net_use(pubIp, 0)
+            if s0 != null and s0.dump_lib != null then libs.push({"m": s0.dump_lib, "src": "router/bounce"})
+            ports = used_ports(router)
+            if ports != null and typeof(ports) == "list" then
+                for p in ports
+                    if p.is_closed then continue
+                    s = metax.net_use(pubIp, port_number(p))
+                    if s != null and s.dump_lib != null then libs.push({"m": s.dump_lib, "src": "svc:" + port_number(p)})
+                end for
+            end if
         end if
     end if
     budget = ARG_BUDGET
@@ -716,7 +737,13 @@ argProbe = function(pubIp, localIp)
     unverifHits = 0     // usable file handle, no local_ip - can't prove it's the victim
     best = null         // best victim-matching handle (shell>computer>file, readable preferred) - for lastAccess / term
     bestScore = -1
+    bestSrc = ""        // the lib src ("inside:22" etc.) + zone that produced best (for the route cache)
+    bestZone = ""
     bestRead = null     // best PASSWD-READING victim handle (reads_passwd=1) - for creds, regardless of kind
+    bestReadSrc = ""
+    bestReadZone = ""
+    pivotScore = -1     // best INTERMEDIATE shell on the victim's OWN subnet (a multi-hop pivot)
+    pivotIp = ""
     seenZone = {}
     for L in libs
         if budget <= 0 then break
@@ -744,13 +771,32 @@ argProbe = function(pubIp, localIp)
                     if sc > bestScore then
                         bestScore = sc
                         best = info.acc
+                        bestSrc = L.src
+                        bestZone = pr.zone
                     end if
                     // keep the first PASSWD-READING victim handle aside - creds needs
                     // reads_passwd, which can be a computer even when `best` is a shell.
-                    if info.readsPasswd and bestRead == null then bestRead = info.acc
+                    if info.readsPasswd and bestRead == null then
+                        bestRead = info.acc
+                        bestReadSrc = L.src
+                        bestReadZone = pr.zone
+                    end if
                 else if info.verifiable then
                     // computer/shell, but NOT the victim (e.g. the foothold) - never stash
+                    // it as access. BUT a SHELL on a machine in the victim's OWN subnet
+                    // is a PIVOT: anchor metaxploit on it and reach the victim from inside
+                    // its subnet (multi-hop). Keep the best such shell (prefer a passwd-
+                    // reader/root), don't discard it just because it's "not the target".
                     elsewhereHits = elsewhereHits + 1
+                    if info.acc.kind == "shell" and subnetOf(info.acc.ip) == subnetOf(localIp) then
+                        psc = 1
+                        if info.readsPasswd then psc = 2
+                        if psc > pivotScore then
+                            pivotScore = psc
+                            globals.pivotShell = info.acc.val
+                            pivotIp = info.acc.ip
+                        end if
+                    end if
                 else
                     // file handle: no local_ip to check against the victim
                     unverifHits = unverifHits + 1
@@ -760,6 +806,13 @@ argProbe = function(pubIp, localIp)
     end for
     final = best
     if bestRead != null then globals.victimRead = bestRead
+    // cache the winning lever (prefer the passwd-reading one creds replays; else the
+    // best handle for a `go` re-entry). port parsed from the lib src tag.
+    if bestRead != null then
+        globals.winLever = {"mode": "optArg", "port": portFromSrc(bestReadSrc), "zone": bestReadZone, "arg": localIp}
+    else if best != null then
+        globals.winLever = {"mode": "optArg", "port": portFromSrc(bestSrc), "zone": bestZone, "arg": localIp}
+    end if
     print("  <color=#888888>  optArg probe: fired " + tried + " - on-victim " + onVictim + ", other-machine " + elsewhereHits + ", unverifiable-file " + unverifHits + ".</color>")
     if bestRead != null and (final == null or final.kind != "file") and bestRead != final then
         print("  <color=#55FF55>  a passwd-reading handle on " + localIp + " was also kept aside - 'creds " + pubIp + " " + localIp + "' will read /etc/passwd through it.</color>")
@@ -776,9 +829,11 @@ argProbe = function(pubIp, localIp)
         return final
     end if
     // Nothing landed on the victim. Be honest about what we DID get.
-    if elsewhereHits > 0 or unverifHits > 0 then
+    if globals.pivotShell != null then
+        print("  <color=#55FFFF>  optArg probe: no handle landed ON " + localIp + ", but a SHELL on " + pivotIp + " (the victim's own subnet) can be used as a PIVOT - chaining through it next.</color>")
+    else if elsewhereHits > 0 or unverifHits > 0 then
         print("  <color=#FFAA00>  optArg probe: handles came back, but NONE were the victim " + localIp + " - they landed on another machine (the foothold's own subnet) or were unverifiable file handles. NOT stashed, so creds/nuke won't touch the wrong box.</color>")
-        print("  <color=#FFAA00>  Those *-arg vulns live on the foothold's forwarded services, which exploit the foothold's LAN, not the victim's deeper subnet. No computer-exploit route reaches " + localIp + " this way - the password-reset lever is the remaining route for this target.</color>")
+        print("  <color=#FFAA00>  Those *-arg vulns live on the foothold's forwarded services, which exploit the foothold's LAN, not the victim's deeper subnet. No computer-exploit route reaches " + localIp + " this way.</color>")
     else
         print("  <color=#FFAA00>  optArg probe: no *-arg vuln returned a usable handle on " + localIp + " (numbers = failed/needs-a-different-arg). Report the lines above.</color>")
     end if
@@ -796,6 +851,7 @@ end function
 credsInsideProbe = function(pubIp, localIp)
     if localIp == "" then return null
     globals.lastMetaInside = null
+    globals.pivotShell = null
     footShell = getFootholdShell(pubIp)
     if footShell != null then
         fhc = footShell.host_computer
@@ -811,6 +867,29 @@ credsInsideProbe = function(pubIp, localIp)
     argProbe(pubIp, localIp)
     vr = globals.victimRead
     if vr != null and vr isa map and vr.hasIndex("ip") and vr.ip == localIp then return vr
+    // MULTI-HOP: pass 1 found no handle ON the victim, but if it landed a SHELL on an
+    // intermediate machine in the victim's OWN subnet (e.g. the .2 that fronts the
+    // victim .3), pivot through it - anchor metaxploit ON that machine and re-probe
+    // the victim from INSIDE its subnet (the same primitive, one hop deeper).
+    pivot = globals.pivotShell
+    if pivot != null then
+        phc = pivot.host_computer
+        pip = "?"
+        if phc != null then pip = phc.local_ip
+        print("  <color=#55FFFF>  multi-hop: a shell on " + pip + " fronts the victim's subnet - chaining through it to reach " + localIp + " ...</color>")
+        mi2 = attachMetax(pivot)
+        if mi2 == null then
+            print("  <color=#FFAA00>  couldn't anchor metaxploit on the intermediate " + pip + " - can't chain. Victim is deeper than a single pivot reaches.</color>")
+            return null
+        end if
+        globals.lastMetaInside = mi2
+        globals.pivotShell = null   // don't chain again from the inside-only pass
+        print("  <color=#55FF55>  metaxploit anchored on " + pip + " - re-probing " + localIp + " from inside its subnet ...</color>")
+        argProbe(pubIp, localIp, true)   // inside-only: scan the victim's OWN libs from the intermediate
+        vr = globals.victimRead
+        if vr != null and vr isa map and vr.hasIndex("ip") and vr.ip == localIp then return vr
+        print("  <color=#FFAA00>  the victim " + localIp + " is deeper than this one pivot (" + pip + ") reaches - no route found. NOT touching " + pip + ".</color>")
+    end if
     return null
 end function
 
