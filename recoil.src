@@ -58,7 +58,7 @@
 //  rights, no shell/SSH needed.
 // =====================================================================
 
-RECOIL_VERSION = "2.20"
+RECOIL_VERSION = "2.21"
 
 // ---------- command-line arguments (handled BEFORE loading libs) ----------
 arg0 = ""
@@ -115,7 +115,9 @@ lastShell = null     // a shell object landed by exploit/creds
 lastShellIp = ""
 lastAccess = null    // {kind, val, ip} of the last machine we gained access to
 skippedVulns = 0     // count of harmful (firewall/password) vulns left unfired
+skippedDetail = []   // {zone, desc, why} of vulns we chose NOT to fire (so we can SHOW them as a clue)
 DIAG = false         // when true, creds prints what each exploit returns (debug)
+readLines = false    // when true, try to capture the game's printed result line per vuln (verify-first; may block)
 OVERFLOW_BUDGET = 10  // max overflow() calls per creds run (too many destabilises the game)
 overflowBudget = 10  // live counter, reset each getAccess
 firedNums = {}       // zones whose overflow returned a NUMBER (firewall/password-reset) - skip re-firing within a run
@@ -421,13 +423,18 @@ scanPairs = function(mlib)
         if sa == null or typeof(sa) != "string" then continue
         segs = sa.split("Unsafe check: ")   // ": " and " " are literal to regex
         for seg in segs
-            if seg.indexOf("*") != null then continue   // needs an argument - skip
             ls = seg.indexOf("<b>")
             if ls == null then continue
             le = seg.indexOf("</b>")
             if le == null then continue
             zone = seg[ls + 3:le]
             if zone == "" then continue
+            desc = seg[le + 4:].trim   // the vuln's own words after the label (the CLUE)
+            if desc.indexOf(char(10)) != null then desc = desc.split(char(10))[0].trim
+            if seg.indexOf("*") != null then   // needs an argument (optArgs) - skip auto-fire, but SHOW it
+                globals.skippedDetail.push({"zone": zone, "desc": desc, "why": "needs an argument (e.g. a user online)"})
+                continue
+            end if
             // SKIP vulns that only CHANGE the victim without giving us access:
             // firewall togglers, and password changers/resets. With creds now
             // trying every vuln, these would otherwise fire - and they're
@@ -442,9 +449,10 @@ scanPairs = function(mlib)
             // firewall or password outright.
             if low.indexOf("firewall") != null or low.indexOf("password") != null then
                 globals.skippedVulns = globals.skippedVulns + 1
+                globals.skippedDetail.push({"zone": zone, "desc": desc, "why": "firewall/password - only alters the victim"})
                 continue
             end if
-            pairs.push({"addr": addr, "zone": zone})
+            pairs.push({"addr": addr, "zone": zone, "desc": desc})
         end for
     end for
     return pairs
@@ -688,6 +696,7 @@ end function
 // or {ok:0, msg}.
 getAccess = function(pubIp, localIp)
     globals.skippedVulns = 0
+    globals.skippedDetail = []
     globals.overflowBudget = OVERFLOW_BUDGET   // cap total overflows per run (stability)
     router = get_router(pubIp)
     if router == null then return {"ok": 0, "msg": "No route to " + pubIp + "."}
@@ -1294,11 +1303,7 @@ getVictimShell = function(pubIp, localIp)
                 t.skipFired = t.skipFired + 1
                 continue
             end if
-            globals.overflowBudget = globals.overflowBudget - 1
-            t.fired = t.fired + 1
-            res = mlib.overflow(pr.addr, pr.zone, localIp)
-            tallyRes(t, res)
-            if typeof(res) == "number" then globals.firedNums[pr.zone] = 1
+            res = fireVuln(mlib, pr, localIp, t)
             if typeof(res) == "shell" then
                 hc = res.host_computer
                 if hc != null and (localIp == "" or hc.local_ip == localIp) then
@@ -1895,6 +1900,74 @@ printTally = function(t)
     print("  <color=#888888>  [" + t.stage + "] libs=" + t.libs + " vulns=" + t.found + " fired=" + t.fired + " skipped=" + (t.skipFired + t.skipBudget) + " (already-fired " + t.skipFired + ", budget " + t.skipBudget + ") -> shell " + t.shell + " / computer " + t.comp + " / file " + t.file + " / number " + t.num + "</color>")
 end function
 
+// Classify a NUMBER overflow result WITHOUT guessing from the (scrambled) label.
+// Hex (hack.src:106): a direct hit (no 3rd arg) returning 1 = firewall-disable,
+// 0 = password-reset; a bounce (3rd arg set) is ambiguous (firewall OR password).
+classifyNum = function(val, extra)
+    if extra != "" then return "number " + val + " - firewall-disable or password-reset (bounce, can't tell apart)"
+    if val == 1 then return "firewall-disable"
+    if val == 0 then return "password-reset"
+    return "number " + val
+end function
+
+// OPT-IN (globals.readLines). user_input("") returns the terminal's current
+// pre-filled line = the game's LAST printed output IF the build leaves it on the
+// input line (Hex hack.src:111). If the build does NOT, this BLOCKS until Enter is
+// pressed (then returns ""). Hence verify-first + default off. Guarded to a string.
+captureLine = function()
+    cap = user_input("")
+    if cap == null or typeof(cap) != "string" then return ""
+    return cap.trim
+end function
+
+// Fire ONE vuln: decrement budget, tally, classify, print the vuln's own scan
+// description (Burt's "what the vulns say" clue) + how it resolved, and - only when
+// readLines is on - try to capture the game's printed result line. Returns the
+// overflow result. extra = "" for a direct hit, or the bounce IP.
+fireVuln = function(mlib, pr, extra, t)
+    globals.overflowBudget = globals.overflowBudget - 1
+    t.fired = t.fired + 1
+    res = mlib.overflow(pr.addr, pr.zone, extra)
+    tallyRes(t, res)
+    ty = typeof(res)
+    tag = ty
+    if ty == "number" then
+        globals.firedNums[pr.zone] = 1
+        tag = classifyNum(res, extra)
+    end if
+    desc = ""
+    if pr isa map and pr.hasIndex("desc") then desc = pr.desc
+    msg = "    vuln '" + pr.zone + "'"
+    if desc != "" then msg = msg + " - " + desc
+    msg = msg + "  => " + tag
+    print("  <color=#888888>" + msg + "</color>")
+    if globals.readLines and ty == "number" then
+        cap = captureLine()
+        if cap != "" then print("  <color=#888888>      game said: " + cap + "</color>")
+    end if
+    return res
+end function
+
+// Show the vulns we did NOT fire (needs-an-argument / firewall / password) with
+// their own words - a clue for what a target needs (e.g. "a user online").
+printSkipped = function()
+    if globals.skippedDetail.len == 0 then return
+    seen = {}
+    lines = []
+    for s in globals.skippedDetail
+        if seen.hasIndex(s.zone) then continue   // same zone shows up once per lib/stage - dedupe
+        seen[s.zone] = 1
+        d = ""
+        if s.hasIndex("desc") and s.desc != "" then d = " - " + s.desc
+        lines.push("  <color=#888888>    '" + s.zone + "'" + d + "  [" + s.why + "]</color>")
+    end for
+    if lines.len == 0 then return
+    print("  <color=#888888>  vulns left unfired (a clue to what this target needs):</color>")
+    for ln in lines
+        print(ln)
+    end for
+end function
+
 // When no bounced overflow returns a SHELL on the victim (it only hands back
 // guest computer/file handles), we can't scp+build+launch the exploit there.
 // 5hell's route: get a shell on the FOOTHOLD (the forwarding machine, directly
@@ -1940,11 +2013,7 @@ getFootholdShell = function(pubIp)
                 t.skipFired = t.skipFired + 1
                 continue
             end if
-            globals.overflowBudget = globals.overflowBudget - 1
-            t.fired = t.fired + 1
-            res = mlib.overflow(pr.addr, pr.zone)
-            tallyRes(t, res)
-            if typeof(res) == "number" then globals.firedNums[pr.zone] = 1
+            res = fireVuln(mlib, pr, "", t)
             if typeof(res) == "shell" then
                 printTally(t)
                 return res
@@ -2024,11 +2093,7 @@ getVictimShellInside = function(metaInside, victimIp)
                 t.skipFired = t.skipFired + 1
                 continue
             end if
-            globals.overflowBudget = globals.overflowBudget - 1
-            t.fired = t.fired + 1
-            res = mlib.overflow(pr.addr, pr.zone)
-            tallyRes(t, res)
-            if typeof(res) == "number" then globals.firedNums[pr.zone] = 1
+            res = fireVuln(mlib, pr, "", t)
             if typeof(res) == "shell" then
                 hc = res.host_computer
                 if hc != null and hc.local_ip == victimIp then
@@ -2084,6 +2149,7 @@ doJump = function(pubIp, localIp, wantUser)
     if tgt == "" then tgt = pubIp
     print("<color=#55FFFF>ReCoil jump @ " + tgt + "</color>  (local root escalation on the victim)")
     globals.firedNums = {}   // fresh per-run: don't carry number-vuln skips across targets
+    globals.skippedDetail = []
     // 1) a SHELL on the victim to run the local exploit from.
     vsh = null
     if lastShell != null then
@@ -2104,6 +2170,7 @@ doJump = function(pubIp, localIp, wantUser)
     if vsh == null then
         print("  <color=#FFAA00>Couldn't get a SHELL on the victim, direct or via the deep pivot.</color>")
         print("  <color=#888888>The diag lines above show where it stopped. If the foothold gave a shell but inside-net_use found none, the next lever is a password-reset vuln on the victim.</color>")
+        printSkipped()
         return
     end if
     vc = vsh.host_computer
@@ -2636,8 +2703,9 @@ while true
             end if
         end if
     else if cmd == "jump" then
+        globals.readLines = (line.lower.indexOf(" lines") != null)
         if tok.len < 2 then
-            print("usage: jump <pubIp> <localIp> [user]   (or jump #N from 'routes')")
+            print("usage: jump <pubIp> <localIp> [user] [lines]   (or jump #N from 'routes')")
         else
             ridx = asRouteIndex(tok[1])
             if ridx > 0 then
@@ -2660,6 +2728,7 @@ while true
                         jwu = tok[2]
                     end if
                 end if
+                if jwu.lower == "lines" or jwu.lower == "diag" then jwu = ""   // flags, not a username
                 doJump(jpub, jlip, jwu)
             end if
         end if
