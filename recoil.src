@@ -53,7 +53,7 @@
 //
 // =====================================================================
 
-RECOIL_VERSION = "2.46"
+RECOIL_VERSION = "2.47"
 
 // ---------- command-line arguments (handled BEFORE loading libs) ----------
 arg0 = ""
@@ -81,6 +81,8 @@ if arg0 == "-h" or arg0 == "--help" or arg0 == "-help" or arg0 == "help" then
     print("  ls [path]   cd [path]   pwd    Browse the held target's filesystem.")
     print("  cat <path>                     Read a file's content (any handle; also read/view).")
     print("  browse [path]                  Interactive file browser window (also tree).")
+    print("  find <name>                    Locate a file on the target by name (also locate).")
+    print("  launch <path> [args]           Run a program on the target, e.g. a mission .exe (also run).")
     print("  get <remote> [localFolder]     Download a file from the target (scp).")
     print("  put <local> [remoteFolder]     Upload a file to the target (scp).")
     print("  intel <pubIp> <localIp>        Collate a recon report (host, access, ports,")
@@ -225,6 +227,10 @@ while true
         print("  ls [path] / cd [path] / pwd  browse the held target's filesystem")
         print("  cat <path>                   read a file's content to screen (any handle; also read/view)")
         print("  browse [path]                interactive file-browser window - navigate + View/Cat (also tree)")
+        print("  find <name>                  locate a file on the target by name (also locate) - e.g. the")
+        print("                               change-a-record mission .exe (PoliceRecords/StudentViewer)")
+        print("  launch <path> [args]         run a program on the target (also run); then change the record")
+        print("                               yourself, or 'term' to do it in a shell - the edit stays manual")
         print("                                (works on any held handle; no args = current dir)")
         print("  get <remote> [localFolder]   download a file from the target (scp; needs a shell)")
         print("  put <local> [remoteFolder]   upload a file to the target (scp; e.g. your kit)")
@@ -509,6 +515,14 @@ while true
         p = ""
         if tok.len >= 2 then p = line[line.indexOf(" ") + 1:].trim
         doBrowse(p)
+    else if cmd == "find" or cmd == "locate" then
+        p = ""
+        if tok.len >= 2 then p = line[line.indexOf(" ") + 1:].trim
+        doFind(p)
+    else if cmd == "launch" or cmd == "run" then
+        p = ""
+        if tok.len >= 2 then p = line[line.indexOf(" ") + 1:].trim
+        doLaunch(p)
     else if cmd == "get" or cmd == "download" then
         if tok.len < 2 then
             print("usage: get <remotePath> [localFolder]")
