@@ -26,6 +26,10 @@
 //    clean [pubIp] [localIp]   Show, then wipe, /var/system.log on the target
 //                              (overwrites it; needs write access = usually root).
 //                              No args = the last machine you accessed.
+//    root <pubIp> <localIp>    Escalate to root: open an SSH session to the
+//                              victim's own IP as root, using the password
+//                              creds recovered. Needs creds to have run first.
+//                              A probe - reports exactly which step works.
 //    routes [clear]            List routes ReCoil remembers between runs
 //                              (public IP, victim IP, way in, logins, log
 //                              state). creds/clean save them automatically so a
@@ -48,7 +52,7 @@
 //  manual is ground truth. scan/ports use already-proven APIs.
 // =====================================================================
 
-RECOIL_VERSION = "2.5"
+RECOIL_VERSION = "2.6"
 
 // ---------- command-line arguments (handled BEFORE loading libs) ----------
 arg0 = ""
@@ -66,6 +70,7 @@ if arg0 == "-h" or arg0 == "--help" or arg0 == "-help" or arg0 == "help" then
     print("                                 read /etc/passwd, decipher, show a window.")
     print("  exploit <ip> [localIp]         Land a shell and report what you got.")
     print("  clean [pubIp] [localIp]        Show + wipe /var/system.log on target.")
+    print("  root <pubIp> <localIp>         Escalate to root via root's own SSH.")
     print("  routes [clear]                 List routes remembered across runs.")
     print("  ports   info   help   clear   exit")
     print("")
@@ -953,6 +958,124 @@ doClean = function(pubIp, localIp)
     end if
 end function
 
+// ---------- privilege escalation (root) ------------------------------
+// Hex's proven route to root (redit0/hex-tool): from a SHELL on the target,
+// open an SSH session to the target's OWN local IP as root using the password
+// we recovered from /etc/passwd -> a root shell. Requirements: a shell on the
+// victim (a bounce often returns only a bare computer, which has no
+// connect_service), root's password (creds cracks it and the route DB stores
+// it), and SSH (port 22) reachable on the victim. This command is a deliberate
+// probe: it reports exactly which step works so we learn what the game allows.
+
+// Try every vuln across every entry lib for a SHELL on the victim (needed to
+// call connect_service). Returns a shell or null.
+getVictimShell = function(pubIp, localIp)
+    router = get_router(pubIp)
+    if router == null then return null
+    cands = []
+    ports = used_ports(router)
+    if ports != null and typeof(ports) == "list" then
+        for p in ports
+            if p.is_closed then continue
+            cands.push(port_number(p))
+        end for
+    end if
+    libs = []
+    s0 = metax.net_use(pubIp, 0)
+    if s0 != null and s0.dump_lib != null then libs.push(s0.dump_lib)
+    for num in cands
+        s = metax.net_use(pubIp, num)
+        if s != null and s.dump_lib != null then libs.push(s.dump_lib)
+    end for
+    for mlib in libs
+        for pr in scanPairs(mlib)
+            res = mlib.overflow(pr.addr, pr.zone, localIp)
+            if typeof(res) == "shell" then
+                hc = res.host_computer
+                if hc != null and (localIp == "" or hc.local_ip == localIp) then return res
+            end if
+        end for
+    end for
+    return null
+end function
+
+// Recover root's password for pub+local: prefer the saved route, else read
+// /etc/passwd now. Returns "" if we can't.
+rootPasswordFor = function(pubIp, localIp)
+    for r in loadRoutes()
+        if r.pub == pubIp and r.local == localIp then
+            for c in r.logins
+                if c.user == "root" and c.pass != "" then return c.pass
+            end for
+        end if
+    end for
+    if crypto == null then return ""
+    acc = getAccess(pubIp, localIp)
+    if acc.ok == 0 then return ""
+    if not acc.readable then return ""
+    rcomp = accessComputer(acc)
+    if rcomp == null then return ""
+    pf = rcomp.File("/etc/passwd")
+    if pf == null then return ""
+    content = pf.get_content
+    if content == null or typeof(content) != "string" then return ""
+    for e in parsePasswd(content)
+        if e.user == "root" then
+            pw = crypto.decipher(e.hash)
+            if typeof(pw) == "string" and pw != "" then return pw
+        end if
+    end for
+    return ""
+end function
+
+doRoot = function(pubIp, localIp)
+    tgt = localIp
+    if tgt == "" then tgt = pubIp
+    print("<color=#55FFFF>ReCoil root @ " + tgt + "</color>  (escalate via root's own SSH)")
+    // 1) root's password
+    rootPass = rootPasswordFor(pubIp, localIp)
+    if rootPass == "" then
+        print("  <color=#FF5555>No root password yet - run 'creds " + pubIp + " " + localIp + "' first (needs a passwd-readable login).</color>")
+        return
+    end if
+    print("  <color=#55FF55>have root's password.</color>")
+    // 2) a shell on the victim to connect FROM
+    print("  getting a shell on " + tgt + " to connect from ...")
+    vsh = getVictimShell(pubIp, localIp)
+    if vsh == null then
+        print("  <color=#FFAA00>Couldn't get a SHELL on the victim - every vuln here returned a computer, not a shell.</color>")
+        print("  <color=#888888>connect_service is a shell method, so root-via-SSH needs one. This is the key in-game unknown; noted.</color>")
+        return
+    end if
+    print("  <color=#55FF55>got a shell.</color>")
+    // 3) open a root SSH session on the victim's own local IP
+    sshIp = localIp
+    if sshIp == "" then sshIp = vsh.host_computer.local_ip
+    print("  opening root SSH on " + sshIp + ":22 ...")
+    rootShell = vsh.connect_service(sshIp, 22, "root", rootPass, "ssh")
+    if rootShell == null then
+        print("  <color=#FFAA00>connect_service returned null - SSH (22) is probably closed on the victim.</color>")
+        return
+    end if
+    if typeof(rootShell) == "string" then
+        print("  <color=#FFAA00>connect_service: " + rootShell + "</color>")
+        return
+    end if
+    if typeof(rootShell) != "shell" then
+        print("  <color=#FFAA00>unexpected result (" + typeof(rootShell) + ") - not a shell.</color>")
+        return
+    end if
+    print("  <color=#55FF55>ROOT SHELL on " + sshIp + "!</color>")
+    rcomp = rootShell.host_computer
+    globals.lastAccess = {"kind": "shell", "val": rootShell, "ip": sshIp}
+    globals.lastShell = rootShell
+    globals.lastShellIp = sshIp
+    // 4) prove it: clean the log as root
+    print("  cleaning the log as root ...")
+    state = cleanMachine(rcomp, sshIp)
+    upsertRoute(pubIp, sshIp, "root ssh", [], state, {"type": "creds"})
+end function
+
 // ---------- command loop ---------------------------------------------
 print("<color=#55FFFF>ReCoil v" + RECOIL_VERSION + "</color> - integrated hack tool. Type 'help' for commands, 'exit' to quit.")
 
@@ -976,9 +1099,11 @@ while true
         print("  exploit <ip> [localIp]        land a shell and report")
         print("  clean [pubIp] [localIp]       show + wipe /var/system.log on the")
         print("                                target (no args = last target)")
+        print("  root <pubIp> <localIp>        escalate to root via root's own SSH")
+        print("                                (needs creds first; probe - reports each step)")
         print("  routes [clear]                list saved routes (remembered across")
         print("                                runs); 'routes clear yes' empties them")
-        print("  creds #N / clean #N           recall saved route N from 'routes'")
+        print("  creds #N / clean #N / root #N recall saved route N from 'routes'")
         print("  ports                         reprint last scan")
         print("  info                current target / last shell")
         print("  clear               clear screen")
@@ -1064,6 +1189,26 @@ while true
                 clip = ""
                 if tok.len >= 3 and is_valid_ip(tok[2]) == 1 then clip = tok[2]
                 doClean(cpub, clip)
+            end if
+        end if
+    else if cmd == "root" or cmd == "escalate" then
+        if tok.len < 2 then
+            print("usage: root <pubIp> <localIp>   (or root #N from 'routes')")
+        else
+            ridx = asRouteIndex(tok[1])
+            if ridx > 0 then
+                r = routeByIndex(ridx)
+                if r == null then
+                    print("<color=#FF5555>no route #" + ridx + " - type 'routes' to see them.</color>")
+                else
+                    print("<color=#888888>route #" + ridx + ": " + r.pub + " -> " + r.local + "</color>")
+                    doRoot(r.pub, r.local)
+                end if
+            else
+                rpub = tok[1]
+                rlip = ""
+                if tok.len >= 3 and is_valid_ip(tok[2]) == 1 then rlip = tok[2]
+                doRoot(rpub, rlip)
             end if
         end if
     else if cmd == "routes" then
