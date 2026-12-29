@@ -785,6 +785,35 @@ argProbe = function(pubIp, localIp)
     return null
 end function
 
+// creds' last resort: when the direct + kernel-router bounce only hand back a
+// non-readable handle (guest/limited), run the SAME optArg route-in that setpass
+// falls through to - anchor metaxploit INSIDE the LAN (best effort, so argProbe can
+// scan the victim's OWN libs for a directly-forwarded or one-hop victim), then
+// argProbe fires the *-arg computer-exploits with the victim LAN IP. argProbe stashes
+// a passwd-reading on-victim handle in globals.victimRead (+ best handle in
+// lastAccess). Returns the victimRead handle if one landed on THIS victim, else null.
+// Reuses getFootholdShell/attachMetax/argProbe - no duplicated exploit code.
+credsInsideProbe = function(pubIp, localIp)
+    if localIp == "" then return null
+    globals.lastMetaInside = null
+    footShell = getFootholdShell(pubIp)
+    if footShell != null then
+        fhc = footShell.host_computer
+        fip = "?"
+        if fhc != null then fip = fhc.local_ip
+        print("  <color=#55FF55>  foothold shell on " + fip + " - anchoring metaxploit inside the LAN ...</color>")
+        mi = attachMetax(footShell)
+        if mi != null then
+            globals.lastMetaInside = mi
+            print("  <color=#55FF55>  metaxploit anchored inside - argProbe can now scan the victim's own libs.</color>")
+        end if
+    end if
+    argProbe(pubIp, localIp)
+    vr = globals.victimRead
+    if vr != null and vr isa map and vr.hasIndex("ip") and vr.ip == localIp then return vr
+    return null
+end function
+
 doJump = function(pubIp, localIp, wantUser)
     tgt = localIp
     if tgt == "" then tgt = pubIp
