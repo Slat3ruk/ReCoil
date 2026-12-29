@@ -1,0 +1,198 @@
+
+// ---------- route cache + resume (go) --------------------------------
+// Burt's ask: REMEMBER the winning way into a target so a repeat visit replays it
+// instead of re-firing every vuln, and RECALL / re-enter a saved target later. The
+// route vault stores the winning lever (mode:port:zone:arg). `go <#N>` replays it:
+// net_use the stored port, RE-SCAN that one lib (robust if the game re-scrambles
+// the vuln labels - the stored zone is only a hint), fire for a handle on the
+// victim, and leave it held as lastAccess / victimRead. Falls back to the full probe
+// + re-caches if the replay fails. Access/read only - NO new escalation, NO nuke.
+
+// (portFromSrc lives in recoil_jump.src - shared with argProbe's lever cache.)
+
+// Fire ONE lib's *-arg computer-exploits with the victim LAN IP (argProbe for a
+// single lib). Returns {best, bestRead} of on-victim handles (either may be null).
+tryLibOptArg = function(mlib, victimIp, arg)
+    best = null
+    bestScore = -1
+    bestRead = null
+    for pr in scanPairs(mlib, true)
+        if globals.overflowBudget <= 0 then break
+        globals.overflowBudget = globals.overflowBudget - 1
+        res = mlib.overflow(pr.addr, pr.zone, arg)
+        info = argResultInfo(res, victimIp)
+        if info.useful and info.onVictim then
+            sc = handleScore(info.acc, info.readsPasswd)
+            if sc > bestScore then
+                bestScore = sc
+                best = info.acc
+            end if
+            if info.readsPasswd and bestRead == null then
+                bestRead = info.acc
+                globals.winZone = pr.zone
+            end if
+        end if
+        if bestRead != null then break
+    end for
+    return {"best": best, "bestRead": bestRead}
+end function
+
+// Replay a saved winning lever to re-establish access on the victim. Returns
+// {acc, victimRead} (acc = handle for lastAccess, prefers a shell; victimRead =
+// passwd-reading handle or null), or null if the replay found nothing on the victim.
+replayLever = function(pub, local, win)
+    mode = win.mode
+    if mode == "" then return null
+    port = 0
+    if win.port != "" then port = win.port.to_int
+    globals.overflowBudget = OVERFLOW_BUDGET
+    globals.winZone = ""
+    if mode == "direct" or mode == "bounce" then
+        sess = metax.net_use(pub, port)
+        if sess == null then return null
+        mlib = sess.dump_lib
+        if mlib == null then return null
+        r = tryLibForVictim(mlib, local, mode)
+        if r == null then return null
+        acc = {"kind": r.kind, "val": r.val, "ip": local}
+        if not r.readable then
+            // a limited handle is still a re-entry (term/clean) - keep it, no passwd
+            return {"acc": acc, "victimRead": null}
+        end if
+        globals.winLever = {"mode": mode, "port": port, "zone": globals.winZone, "arg": win.arg}
+        return {"acc": acc, "victimRead": acc}
+    else if mode == "optArg" then
+        // the *-arg route needs an INSIDE-the-LAN vantage: anchor metaxploit on the
+        // foothold, then net_use the victim's own lib and fire with the LAN IP.
+        globals.lastMetaInside = null
+        footShell = getFootholdShell(pub)
+        if footShell == null then return null
+        mi = attachMetax(footShell)
+        if mi == null then return null
+        globals.lastMetaInside = mi
+        arg = win.arg
+        if arg == "" then arg = local
+        sess = mi.net_use(local, port)
+        if sess == null then return null
+        mlib = sess.dump_lib
+        if mlib == null then return null
+        res = tryLibOptArg(mlib, local, arg)
+        if res.best == null and res.bestRead == null then return null
+        acc = res.best
+        if acc == null then acc = res.bestRead
+        globals.winLever = {"mode": "optArg", "port": port, "zone": globals.winZone, "arg": arg}
+        return {"acc": acc, "victimRead": res.bestRead}
+    end if
+    return null
+end function
+
+// Stash a replay result as the held access (lastAccess + shell + victimRead).
+stashGoAccess = function(res, local)
+    if res == null then return
+    if res.acc != null then
+        globals.lastAccess = res.acc
+        if res.acc.kind == "shell" then
+            globals.lastShell = res.acc.val
+            globals.lastShellIp = local
+        end if
+    end if
+    if res.victimRead != null then globals.victimRead = res.victimRead
+end function
+
+// creds fast-path: if a saved route for pub+local carries a winning lever, replay it
+// to pre-seed a passwd-reading handle so creds can skip the full inside probe.
+// Returns the victimRead handle, or null (then creds probes as usual).
+tryCachedLever = function(pub, local)
+    r = null
+    for rt in loadRoutes()
+        if rt.pub == pub and rt.local == local then
+            r = rt
+            break
+        end if
+    end for
+    if r == null or not r.hasIndex("win") or r.win == "" then return null
+    win = decWin(r.win)
+    if win.mode == "" then return null
+    print("  <color=#888888>cached way in on file (" + win.mode + ":" + win.port + ") - replaying it instead of the full probe ...</color>")
+    res = replayLever(pub, local, win)
+    if res == null then
+        print("  <color=#FFAA00>  cached path didn't land - falling back to the full probe.</color>")
+        return null
+    end if
+    stashGoAccess(res, local)
+    if globals.winLever != null then upsertRoute(pub, local, "", [], "", {"win": encWin(globals.winLever)})
+    if res.victimRead != null then
+        print("  <color=#55FF55>  cached path worked - passwd-reading handle re-held on " + local + ".</color>")
+        return res.victimRead
+    end if
+    print("  <color=#888888>  cached path re-held a " + res.acc.kind + " on " + local + " (no passwd read - creds will probe on).</color>")
+    return null
+end function
+
+// `go <#N>` / `go <pub> <local>`: re-enter a saved target at the access we last
+// held. Replays the cached lever; falls back to the full getAccess + inside probe
+// (and re-caches) if it fails. Leaves the handle held and reports what's next.
+doGo = function(pub, local)
+    if pub == "" then
+        print("<color=#FFAA00>usage: go <#N>   (re-enter a saved route; also go <pubIp> <localIp>)</color>")
+        return
+    end if
+    tgt = local
+    if tgt == "" then tgt = pub
+    print("<color=#55FFFF>ReCoil go @ " + tgt + "</color>  (re-enter a saved target)")
+    r = null
+    for rt in loadRoutes()
+        if rt.pub == pub and (rt.local == local or local == "") then
+            r = rt
+            break
+        end if
+    end for
+    if r != null and local == "" then local = r.local
+    held = false
+    if r != null and r.hasIndex("win") and r.win != "" then
+        win = decWin(r.win)
+        print("  <color=#888888>cached way in: " + win.mode + " via port " + win.port + " - replaying (re-scanning that lib) ...</color>")
+        res = replayLever(pub, local, win)
+        if res != null then
+            stashGoAccess(res, local)
+            held = true
+            k = "handle"
+            if res.acc != null then k = res.acc.kind
+            print("  <color=#55FF55>replay succeeded - " + k + " re-held on " + local + " (priv " + resolvePriv(globals.lastAccess) + ").</color>")
+            if globals.winLever != null then upsertRoute(pub, local, "", [], "", {"win": encWin(globals.winLever)})
+        else
+            print("  <color=#FFAA00>replay found nothing on " + local + " - the saved path changed; running the full probe ...</color>")
+        end if
+    else
+        print("  <color=#888888>no cached way in for this target yet - running the full probe (it'll be cached once it lands) ...</color>")
+    end if
+    if not held then
+        acc = getAccess(pub, local)
+        if acc.ok == 1 then
+            globals.lastAccess = {"kind": acc.kind, "val": acc.val, "ip": local}
+            if acc.kind == "shell" then
+                globals.lastShell = acc.val
+                globals.lastShellIp = local
+            end if
+            held = acc.readable
+            if globals.winLever != null then upsertRoute(pub, local, "", [], "", {"win": encWin(globals.winLever)})
+        end if
+        if not held then
+            vr = credsInsideProbe(pub, local)
+            if vr != null then
+                held = true
+                if globals.winLever != null then upsertRoute(pub, local, "", [], "", {"win": encWin(globals.winLever)})
+            end if
+        end if
+    end if
+    la = globals.lastAccess
+    if la == null or not (la isa map) or not la.hasIndex("ip") or la.ip != local then
+        print("  <color=#FFAA00>couldn't re-enter " + local + " - the saved path is gone and the full probe found no way in. Try creds/jump/setpass.</color>")
+        return
+    end if
+    p = resolvePriv(la)
+    print("  <color=#55FF55>held: " + la.kind + " on " + la.ip + " (priv " + p + ").</color>")
+    nxt = "'creds " + pub + " " + local + "' to read passwd, 'clean' to wipe the log, 'intel' for the report"
+    if la.kind == "shell" then nxt = "'term' to drop into a shell on it, or " + nxt
+    print("  <color=#888888>next: " + nxt + ".</color>")
+end function
