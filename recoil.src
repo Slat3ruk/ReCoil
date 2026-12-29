@@ -58,7 +58,7 @@
 //  rights, no shell/SSH needed.
 // =====================================================================
 
-RECOIL_VERSION = "2.24"
+RECOIL_VERSION = "2.25"
 
 // ---------- command-line arguments (handled BEFORE loading libs) ----------
 arg0 = ""
@@ -2246,7 +2246,11 @@ argProbe = function(pubIp, localIp)
             tried = tried + 1
             res = L.m.overflow(pr.addr, pr.zone, localIp)
             info = argResultInfo(res, localIp)
-            print("  <color=#888888>    [" + L.src + "] '" + pr.zone + "' + " + localIp + " => " + info.txt + "</color>")
+            raw = ""
+            if typeof(res) != "shell" and typeof(res) != "computer" and typeof(res) != "file" then raw = captureLine()
+            rawtxt = ""
+            if raw != "" then rawtxt = "  <color=#666666>[game: " + raw + "]</color>"
+            print("  <color=#888888>    [" + L.src + "] '" + pr.zone + "' + " + localIp + " => " + info.txt + "</color>" + rawtxt)
             if info.useful then
                 if info.onVictim then
                     // a verified victim handle - the real route in
@@ -2802,6 +2806,8 @@ doSetpass = function(pubIp, localIp, password)
     budget = SETPASS_BUDGET
     found = []
     seen = {}
+    capHits = 0   // how many fires gave us a readable game line (is the capture working at all?)
+    fires = 0
     for L in libs
         if budget <= 0 then break
         for pr in scanPairs(L.m)
@@ -2810,9 +2816,19 @@ doSetpass = function(pubIp, localIp, password)
             if seen.hasIndex(key) then continue
             seen[key] = 1
             budget = budget - 1
+            fires = fires + 1
+            // fire with "" = no password set (safe probe). We classify by the GAME'S
+            // printed line, not the return value: a reset prints "...password for user
+            // X..." whatever it returns on this build. (Hex's method.)
             res = L.m.overflow(pr.addr, pr.zone, "")
-            if typeof(res) == "number" and res == 0 then
-                user = userFromCapture(captureLine())
+            cap = captureLine()
+            if cap != "" then capHits = capHits + 1
+            // always show the raw capture - if these come back empty, user_input()
+            // capture isn't working on this build and that's the real bug to chase.
+            print("  <color=#666666>    [" + L.src + "] '" + pr.zone + "' ret=" + typeof(res) + " raw: " + cap + "</color>")
+            low = cap.lower
+            if low.indexOf("password for user") != null then
+                user = userFromCapture(cap)
                 if user != "" then
                     where = "ON THE VICTIM"
                     tagc = "<color=#55FF55>"
@@ -2828,7 +2844,13 @@ doSetpass = function(pubIp, localIp, password)
     end for
 
     if found.len == 0 then
-        print("  <color=#FFAA00>  no password-reset vuln detected (nothing returned a 'user X' line). This victim may expose none we can reach - we may be at the limit of what it allows. Report the run.</color>")
+        if capHits == 0 and fires > 0 then
+            print("  <color=#FF5555>  the game's result lines came back EMPTY on all " + fires + " fires - user_input() capture isn't returning text on this build, so we can't read which user a reset hits. That, not the absence of resets, is the blocker (your run clearly showed 'can't change password for user X' on screen).</color>")
+        else
+            print("  <color=#FFAA00>  no password-reset vuln detected (no 'password for user X' line). This victim may expose none we can reach.</color>")
+        end if
+        print("  <color=#888888>  trying Burt's other idea next: fire the *-arg computer-exploits with the LAN IP, now that we're anchored INSIDE the LAN ...</color>")
+        argProbe(pubIp, localIp)
         return
     end if
 
@@ -2841,7 +2863,9 @@ doSetpass = function(pubIp, localIp, password)
         end if
     end for
     if pick == null then
-        print("  <color=#FFAA00>  the only reset vulns found are on the FOOTHOLD, not the victim " + localIp + " - resetting there won't get us onto the victim. No route in this way.</color>")
+        print("  <color=#FFAA00>  the only reset vulns found are on the FOOTHOLD, not the victim " + localIp + " - resetting there won't get us onto the victim.</color>")
+        print("  <color=#888888>  trying Burt's other idea: fire the *-arg computer-exploits with the LAN IP from INSIDE the LAN ...</color>")
+        argProbe(pubIp, localIp)
         return
     end if
 
