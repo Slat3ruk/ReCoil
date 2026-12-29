@@ -19,3 +19,62 @@ splitFirst = function(s)
     if sp == null then return [s, ""]
     return [s[:sp], s[sp + 1:]]
 end function
+
+// ---------- route / status header (5hell / Hex "where are we" line) --
+// Pure DISPLAY of the access ReCoil already holds - no exploitation. Shows,
+// above every prompt: the current route (public IP -> the machine we hold),
+// the privilege level of the held handle, and whether that machine is the
+// intended victim or a foothold. The privilege is read ONCE per command (via
+// the existing permission-climb, resolvePriv) and cached, so redrawing the
+// prompt each loop costs nothing.
+routePub = ""       // public IP of the current route (the foothold/front)
+routeVictim = ""    // the intended victim local IP for this route
+routePriv = ""      // cached privilege string for the held handle (resolvePriv)
+routeWhere = ""     // "victim" / "foothold" / ""
+
+// Recompute the cached status from the handle we hold. Call after a command
+// that may have changed the held access, passing the command's public/victim
+// IPs (empty = leave the remembered ones). Does ONE permission read on a
+// handle we already own; fires no exploit.
+refreshStatus = function(pub, victim)
+    if pub != null and pub != "" then globals.routePub = pub
+    if victim != null and victim != "" then globals.routeVictim = victim
+    if globals.lastAccess == null then
+        globals.routePriv = ""
+        globals.routeWhere = ""
+        return
+    end if
+    globals.routePriv = resolvePriv(globals.lastAccess)
+    heldIp = ""
+    if globals.lastAccess isa map and globals.lastAccess.hasIndex("ip") then heldIp = globals.lastAccess.ip
+    if heldIp != "" and globals.routeVictim != "" and heldIp == globals.routeVictim then
+        globals.routeWhere = "victim"
+    else if heldIp != "" then
+        globals.routeWhere = "foothold"
+    else
+        globals.routeWhere = ""
+    end if
+end function
+
+// The one-line context header printed above the ReCoil> prompt. Cheap: reads
+// only cached globals (no I/O), so it's safe to print every loop.
+recoilHeader = function()
+    if globals.lastAccess == null then
+        base = "[ReCoil] no active session"
+        if globals.routePub != "" then base = base + "   (last route " + globals.routePub + " -> " + globals.routeVictim + ")"
+        return "<color=#555555>" + base + "</color>"
+    end if
+    heldIp = "?"
+    if globals.lastAccess isa map and globals.lastAccess.hasIndex("ip") then heldIp = globals.lastAccess.ip
+    route = globals.routePub
+    if route == "" then route = "(local)"
+    priv = globals.routePriv
+    if priv == "" then priv = "unknown"
+    pcol = "#FFAA00"
+    if priv == "root" then pcol = "#55FF55"
+    whereTxt = ""
+    if globals.routeWhere != "" then whereTxt = "  <color=#888888>[on " + globals.routeWhere + "]</color>"
+    kind = ""
+    if globals.lastAccess isa map and globals.lastAccess.hasIndex("kind") then kind = " " + globals.lastAccess.kind
+    return "<color=#55FFFF>[route]</color> " + route + " -> " + heldIp + "  <color=" + pcol + ">" + priv + "</color>" + "<color=#888888>" + kind + "</color>" + whereTxt
+end function
