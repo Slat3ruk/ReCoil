@@ -63,8 +63,26 @@ decPorts = function(s)
     return out
 end function
 
+// The winning exploit lever, packed as mode:port:zone:arg, so `go` can replay the
+// path that last got us in (re-scanning that one lib, with the zone as a hint).
+encWin = function(lv)
+    if lv == null then return ""
+    return sanTok(lv.mode) + ":" + sanTok("" + lv.port) + ":" + sanTok(lv.zone) + ":" + sanTok(lv.arg)
+end function
+
+decWin = function(s)
+    out = {"mode": "", "port": "", "zone": "", "arg": ""}
+    if s == null or s == "" then return out
+    f = s.split(":")
+    if f.len > 0 then out.mode = f[0]
+    if f.len > 1 then out.port = f[1]
+    if f.len > 2 then out.zone = f[2]
+    if f.len > 3 then out.arg = f[3]
+    return out
+end function
+
 blankRoute = function(pub, local)
-    return {"pub": pub, "local": local, "via": "", "logins": [], "logState": "unknown", "type": "creds", "mailId": "", "client": "", "wantUser": "", "answered": "0", "ports": []}
+    return {"pub": pub, "local": local, "via": "", "logins": [], "logState": "unknown", "type": "creds", "mailId": "", "client": "", "wantUser": "", "answered": "0", "ports": [], "win": ""}
 end function
 
 loadRoutes = function()
@@ -77,10 +95,10 @@ loadRoutes = function()
     for line in content.split(char(10))
         if line == "" then continue
         col = line.split(char(9))
-        while col.len < 11
+        while col.len < 12
             col.push("")
         end while
-        r = {"pub": col[0], "local": col[1], "via": col[2], "logins": decLogins(col[3]), "logState": col[4], "type": col[5], "mailId": col[6], "client": col[7], "wantUser": col[8], "answered": col[9], "ports": decPorts(col[10])}
+        r = {"pub": col[0], "local": col[1], "via": col[2], "logins": decLogins(col[3]), "logState": col[4], "type": col[5], "mailId": col[6], "client": col[7], "wantUser": col[8], "answered": col[9], "ports": decPorts(col[10]), "win": col[11]}
         if r.logState == "" then r.logState = "unknown"
         if r.type == "" then r.type = "creds"
         out.push(r)
@@ -93,7 +111,9 @@ saveRoutes = function(routes)
     for r in routes
         rPorts = []
         if r.hasIndex("ports") then rPorts = r.ports
-        row = [r.pub, r.local, r.via, encLogins(r.logins), r.logState, r.type, r.mailId, r.client, r.wantUser, r.answered, encPorts(rPorts)]
+        rWin = ""
+        if r.hasIndex("win") then rWin = r.win
+        row = [r.pub, r.local, r.via, encLogins(r.logins), r.logState, r.type, r.mailId, r.client, r.wantUser, r.answered, encPorts(rPorts), rWin]
         lines.push(row.join(char(9)))
     end for
     body = lines.join(char(10))
@@ -133,8 +153,10 @@ upsertRoute = function(pub, local, via, logins, logState, extra)
     if logins != null and logins.len > 0 then found.logins = logins
     if logState != "" then found.logState = logState
     if not found.hasIndex("ports") then found.ports = []
+    if not found.hasIndex("win") then found.win = ""
     if extra != null then
         if extra.hasIndex("ports") and extra.ports != null and extra.ports.len > 0 then found.ports = extra.ports
+        if extra.hasIndex("win") and extra.win != null and extra.win != "" then found.win = extra.win
         if extra.hasIndex("type") and extra.type != "" then found.type = extra.type
         if extra.hasIndex("mailId") and extra.mailId != "" then found.mailId = extra.mailId
         if extra.hasIndex("client") and extra.client != "" then found.client = extra.client

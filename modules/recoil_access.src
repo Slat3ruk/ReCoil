@@ -194,6 +194,7 @@ tryLibForVictim = function(mlib, localIp, mode)
             if fileAcc == null and canReadPasswdFile(res) then
                 // a file handle has no local_ip, so it can't be machine-verified
                 fileAcc = {"kind": "file", "val": res, "readable": true, "verified": false, "realIp": ""}
+                globals.winZone = pr.zone   // remember the winning vuln (a hint for 'go')
                 break   // got a passwd-reading handle - stop firing (don't overload)
             end if
             continue
@@ -209,8 +210,14 @@ tryLibForVictim = function(mlib, localIp, mode)
             // DIFFERENT local_ip, don't throw it away, but keep it as UNVERIFIED:
             // a bounced priv-esc can land root on the foothold, not the victim, so
             // its users may be the wrong machine's. Record the real IP it reports.
-            if verified then return {"kind": rt, "val": res, "readable": true, "verified": true, "realIp": comp.local_ip}
-            if unver == null then unver = {"kind": rt, "val": res, "readable": true, "verified": false, "realIp": comp.local_ip}
+            if verified then
+                globals.winZone = pr.zone   // remember the winning vuln (a hint for 'go')
+                return {"kind": rt, "val": res, "readable": true, "verified": true, "realIp": comp.local_ip}
+            end if
+            if unver == null then
+                globals.winZone = pr.zone
+                unver = {"kind": rt, "val": res, "readable": true, "verified": false, "realIp": comp.local_ip}
+            end if
             break   // got a passwd-reading handle - stop firing more overflows here
         else
             // a limited (non-reading) handle - only trust it as a fallback when
@@ -238,6 +245,8 @@ end function
 getAccess = function(pubIp, localIp)
     globals.skippedVulns = 0
     globals.skippedDetail = []
+    globals.winLever = null   // recompute the winning lever this run (for the route cache)
+    globals.winZone = ""
     globals.overflowBudget = OVERFLOW_BUDGET   // cap total overflows per run (stability)
     router = get_router(pubIp)
     if router == null then return {"ok": 0, "msg": "No route to " + pubIp + "."}
@@ -302,6 +311,7 @@ getAccess = function(pubIp, localIp)
             print("  <color=#55FF55>" + label + " gave full read access (" + r.kind + ")</color>")
             r.ok = 1
             r.via = label
+            globals.winLever = {"mode": "direct", "port": num, "zone": globals.winZone, "arg": ""}
             return r
         end if
         if best == null then
@@ -339,6 +349,9 @@ getAccess = function(pubIp, localIp)
             print("  <color=#55FF55>bounce via " + bl.via + " reached " + localIp + " with read access (" + r.kind + ")</color>")
             r.ok = 1
             r.via = bl.via + " (bounce)"
+            bport = 0
+            if bl.via != "kernel router" and bl.via.len > 5 then bport = bl.via[5:].to_int
+            globals.winLever = {"mode": "bounce", "port": bport, "zone": globals.winZone, "arg": localIp}
             return r
         end if
         if best == null then
