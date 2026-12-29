@@ -50,9 +50,15 @@
 //  scan_address -> overflow) is built from the official GreyScript API
 //  reference and is NEW to this toolkit - test on your build; the in-game
 //  manual is ground truth. scan/ports use already-proven APIs.
+//
+//  v2.7: creds no longer fires firewall/password-changing vulns (they only
+//  alter the victim). It also uses a privileged FILE/FOLDER handle when an
+//  overflow returns one ("Privileges obtained from user: root") - navigating
+//  from it to read /etc/passwd and wipe /var/system.log with that handle's
+//  rights, no shell/SSH needed.
 // =====================================================================
 
-RECOIL_VERSION = "2.6"
+RECOIL_VERSION = "2.7"
 
 // ---------- command-line arguments (handled BEFORE loading libs) ----------
 arg0 = ""
@@ -106,6 +112,7 @@ scanRows = []        // list of maps {num, service, version, closed}
 lastShell = null     // a shell object landed by exploit/creds
 lastShellIp = ""
 lastAccess = null    // {kind, val, ip} of the last machine we gained access to
+skippedVulns = 0     // count of harmful (firewall/password) vulns left unfired
 
 // ---------- route database (persisted on OUR machine) ----------------
 // Burt wants ReCoil to REMEMBER routes between runs so a machine can be
@@ -415,16 +422,24 @@ scanPairs = function(mlib)
             if le == null then continue
             zone = seg[ls + 3:le]
             if zone == "" then continue
-            // Priority: try vulns that tend to yield a shell/computer BEFORE the
-            // ones that just toggle a firewall or reset a password (which change
-            // the target without giving access). Lower prio = tried first.
-            prio = 1
+            // SKIP vulns that only CHANGE the victim without giving us access:
+            // firewall togglers, and password changers/resets. With creds now
+            // trying every vuln, these would otherwise fire - and they're
+            // harmful (a password-reset took our bounce IP as the new password;
+            // a firewall toggle just alters the target). Credential farming
+            // never needs them, so leave them out entirely.
             low = seg.lower
-            if low.indexOf("firewall") != null or low.indexOf("password") != null then prio = 2
-            pairs.push({"addr": addr, "zone": zone, "prio": prio})
+            if low.indexOf("firewall") != null then
+                globals.skippedVulns = globals.skippedVulns + 1
+                continue
+            end if
+            if low.indexOf("password") != null and (low.indexOf("change") != null or low.indexOf("reset") != null or low.indexOf("overwrite") != null or low.indexOf("modify") != null) then
+                globals.skippedVulns = globals.skippedVulns + 1
+                continue
+            end if
+            pairs.push({"addr": addr, "zone": zone})
         end for
     end for
-    if pairs.len > 1 then pairs.sort("prio")
     return pairs
 end function
 
@@ -445,12 +460,64 @@ resultComputer = function(res, rt)
     return null
 end function
 
+// Some overflow vulns return a FILE/FOLDER object instead of a computer/shell
+// ("Privileges obtained from user: root" = a privileged file handle). A file
+// handle is a full filesystem handle: climb to root via .parent, then descend
+// the path. Lets us read /etc/passwd and wipe /var/system.log with that handle's
+// rights (often root) - no shell or SSH needed. (Hex's resolveFile, confirmed.)
+fileResolve = function(fileHandle, path)
+    if fileHandle == null then return null
+    root = fileHandle
+    guard = 0
+    while root.path != "/"
+        root = root.parent
+        if root == null then return null
+        guard = guard + 1
+        if guard > 64 then return null
+    end while
+    current = root
+    for segment in path.split("/")
+        if segment == "" or segment == "." then continue
+        if not current.is_folder then return null
+        found = null
+        for f in current.get_folders + current.get_files
+            if f.name == segment then
+                found = f
+                break
+            end if
+        end for
+        if found == null then return null
+        current = found
+    end for
+    return current
+end function
+
+// Can we read /etc/passwd through a file handle?
+canReadPasswdFile = function(fileHandle)
+    pf = fileResolve(fileHandle, "/etc/passwd")
+    if pf == null then return false
+    if pf.is_binary then return false
+    if pf.has_permission("r") != 1 then return false
+    return true
+end function
+
+// Open a file at any path using whatever access we hold (computer/shell File,
+// or navigation from a file handle).
+accFile = function(acc, path)
+    if acc == null then return null
+    if acc.kind == "file" then return fileResolve(acc.val, path)
+    c = accessComputer(acc)
+    if c == null then return null
+    return c.File(path)
+end function
+
 // Try EVERY vuln in one metaLib and keep the BEST access. mode "direct" =
 // overflow(addr,zone) (the machine itself); mode "bounce" = overflow(addr,zone,
 // localIp) (a device behind it). Returns the first access that can READ
 // /etc/passwd; else the best shell/computer found (readable=false); else null.
 tryLibForVictim = function(mlib, localIp, mode)
     fallback = null
+    fileAcc = null
     for pr in scanPairs(mlib)
         if mode == "bounce" then
             res = mlib.overflow(pr.addr, pr.zone, localIp)
@@ -458,7 +525,16 @@ tryLibForVictim = function(mlib, localIp, mode)
             res = mlib.overflow(pr.addr, pr.zone)
         end if
         rt = typeof(res)
-        if rt != "shell" and rt != "computer" and rt != "file" then continue
+        if rt == "file" then
+            // A file/folder handle - can't check local_ip (a file has none), so
+            // it's preferred only below a verified computer/shell. If it can read
+            // /etc/passwd it's a passwd-reading access in its own right.
+            if fileAcc == null and canReadPasswdFile(res) then
+                fileAcc = {"kind": "file", "val": res, "readable": true}
+            end if
+            continue
+        end if
+        if rt != "shell" and rt != "computer" then continue
         comp = resultComputer(res, rt)
         if localIp != "" then
             if comp == null then continue
@@ -476,6 +552,8 @@ tryLibForVictim = function(mlib, localIp, mode)
             end if
         end if
     end for
+    // A readable file handle beats a limited (non-reading) computer/shell.
+    if fileAcc != null then return fileAcc
     return fallback
 end function
 
@@ -484,6 +562,7 @@ end function
 // through every vuln and every entry service). Returns {ok, kind, val, readable}
 // or {ok:0, msg}.
 getAccess = function(pubIp, localIp)
+    globals.skippedVulns = 0
     router = get_router(pubIp)
     if router == null then return {"ok": 0, "msg": "No route to " + pubIp + "."}
     ports = used_ports(router)
@@ -669,19 +748,22 @@ doCreds = function(pubIp, localIp, wantUser)
         print("  <color=#FF5555>" + acc.msg + "</color>")
         return
     end if
-    rcomp = accessComputer(acc)
-    if rcomp == null then
-        print("  <color=#FF5555>Landed a " + acc.kind + " but couldn't get a computer handle.</color>")
-        return
+    if skippedVulns > 0 then
+        print("  <color=#888888>(left " + skippedVulns + " firewall/password-changing vuln(s) unfired - they'd only alter the victim)</color>")
     end if
     shownIp = localIp
     if shownIp == "" then shownIp = pubIp
     // Always keep the handle so 'clean' / escalation can reuse it, even if it
-    // can't read passwd.
+    // can't read passwd. A "file" access is a privileged file handle (no
+    // computer object) - we read/write by navigating from it.
     globals.lastAccess = {"kind": acc.kind, "val": acc.val, "ip": shownIp}
     if acc.kind == "shell" then
         globals.lastShell = acc.val
         globals.lastShellIp = shownIp
+    end if
+    if acc.kind == "file" then
+        print("  <color=#55FF55>got a privileged file handle (often root) - reading the filesystem through it.</color>")
+        print("  <color=#888888>(a file has no local_ip, so this isn't machine-verified; the users below are the check)</color>")
     end if
     // getAccess already tried EVERY vuln and entry service for one that can read
     // /etc/passwd. If none could, we hold only a limited login (e.g. guest).
@@ -696,7 +778,7 @@ doCreds = function(pubIp, localIp, wantUser)
         upsertRoute(pubIp, shownIp, via, [], "needs_clean", {"type": "creds", "wantUser": wantUser})
         return
     end if
-    pf = rcomp.File("/etc/passwd")
+    pf = accFile(acc, "/etc/passwd")
     if pf == null then
         print("  <color=#FF5555>/etc/passwd vanished after landing - try creds again.</color>")
         return
@@ -856,8 +938,8 @@ LOG_PATH = "/var/system.log"
 // "cleaned" is only printed when the log is actually empty afterwards.
 // Returns a log-state string for the route record: "empty" | "unreadable" |
 // "needs_clean" (no write access) | "cleaned".
-cleanMachine = function(comp, label)
-    lf = comp.File(LOG_PATH)
+cleanMachine = function(acc, label)
+    lf = accFile(acc, LOG_PATH)
     if lf == null then
         print("  " + label + ": no " + LOG_PATH + " (nothing to clean).")
         return "empty"
@@ -898,7 +980,7 @@ cleanMachine = function(comp, label)
         return "needs_clean"
     end if
     // Verify by re-reading.
-    lf2 = comp.File(LOG_PATH)
+    lf2 = accFile(acc, LOG_PATH)
     after = ""
     if lf2 != null then
         after = lf2.get_content
@@ -941,12 +1023,7 @@ doClean = function(pubIp, localIp)
         acc = {"kind": a.kind, "val": a.val, "ip": label}
         globals.lastAccess = acc
     end if
-    comp = accessComputer(acc)
-    if comp == null then
-        print("  <color=#FF5555>No computer handle to clean (got a " + acc.kind + ").</color>")
-        return
-    end if
-    state = cleanMachine(comp, label)
+    state = cleanMachine(acc, label)
     print("  <color=#888888>only this machine is cleaned - routers on the path keep their own logs (route-wide cleaning + priv-esc come next).</color>")
     // Record the log state on the route. With explicit IPs we know the public
     // IP (and the way in), so upsert; for a no-arg clean we only know the
@@ -1013,9 +1090,7 @@ rootPasswordFor = function(pubIp, localIp)
     acc = getAccess(pubIp, localIp)
     if acc.ok == 0 then return ""
     if not acc.readable then return ""
-    rcomp = accessComputer(acc)
-    if rcomp == null then return ""
-    pf = rcomp.File("/etc/passwd")
+    pf = accFile(acc, "/etc/passwd")
     if pf == null then return ""
     content = pf.get_content
     if content == null or typeof(content) != "string" then return ""
@@ -1066,13 +1141,12 @@ doRoot = function(pubIp, localIp)
         return
     end if
     print("  <color=#55FF55>ROOT SHELL on " + sshIp + "!</color>")
-    rcomp = rootShell.host_computer
     globals.lastAccess = {"kind": "shell", "val": rootShell, "ip": sshIp}
     globals.lastShell = rootShell
     globals.lastShellIp = sshIp
     // 4) prove it: clean the log as root
     print("  cleaning the log as root ...")
-    state = cleanMachine(rcomp, sshIp)
+    state = cleanMachine(globals.lastAccess, sshIp)
     upsertRoute(pubIp, sshIp, "root ssh", [], state, {"type": "creds"})
 end function
 
