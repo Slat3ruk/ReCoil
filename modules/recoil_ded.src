@@ -1,59 +1,78 @@
 // =====================================================================
 //  recoil_ded.src  -  'ded' = database edit (change-a-record missions)
 //
-//  One command for the StudentsViewer / PoliceRecord mission type. The
-//  mission gives a PUBLIC IP and the DATABASE's LOCAL IP; the record is
-//  edited NOT on the DB box (often shell-less) but through a record-viewer
-//  program that runs on a TEACHER'S / STAFF computer on the same LAN.
+//  The StudentsViewer / PoliceRecord mission type. The mission gives a
+//  PUBLIC IP and the DATABASE's LOCAL IP; the record is edited NOT on the
+//  DB box (often shell-less) but through a record-viewer program that runs
+//  on a TEACHER'S / STAFF computer on the same LAN.
 //
 //  ded <pub> <dbLocal>:
-//    1) resolve the route (the DB box is usually shell-less - skip it)
-//    2) enumerate the LAN boxes behind the public IP and find the one that
-//       (a) gives a shell AND (b) actually hosts the record viewer - so the
-//       teacher's box picks itself by who has the .exe, not by name/subnet
-//    3) land a shell there (reusing jump's shell-landing + the replay cache)
-//    4) locate the viewer by its real on-disk names and AUTO-LAUNCH it by
-//       full path (the 'command not found from home' gotcha is why full path)
-//    5) HAND OFF - the player changes the record in the viewer's GUI and
-//       saves. The edit stays a human step; ReCoil NEVER edits a record.
-//    6) best-effort CLEAN the log on every box it touched on the way out;
-//       where only a guest handle is held (can't write /var), it says so
-//       honestly and leaves the route needs_clean rather than faking root.
+//    1) enumerate the LAN boxes behind the public IP - the router's
+//       forwarded LAN IPs AND its un-forwarded devices (the staff box may
+//       not be forwarded), minus the shell-less DB box
+//    2) REACH each box for real with creds' direct+bounce engine
+//       (getAccess) - the kernel-router bounce fires with each box's own
+//       LAN IP and verifies it, so we probe distinct boxes, not the public
+//       machine three times
+//    3) LOCATE the viewer with ANY handle (find works on a computer/root-
+//       file handle, no shell needed) - identify which box hosts it first
+//    4) only THEN land a shell on that one box and AUTO-LAUNCH the viewer
+//       by full path; hand off for the edit (the record change stays the
+//       player's step - ReCoil NEVER edits a record)
+//    5) best-effort CLEAN the log on every box touched on the way out
+//       (a root file handle can actually write it; a guest shell can't -
+//       say so honestly and leave the route needs_clean)
 //
-//  ACCESS + locate + launch + handoff + honest log-clean only. No record
-//  editing, no escalation beyond landing the shell the viewer needs.
+//  HONEST BOUNDARY: if no box we can reach exposes a shell-returning vuln
+//  (no foothold shell, no direct shell), there is no lever to RUN the
+//  viewer. ded then reports where the viewer is and that it can't be auto-
+//  run with current levers, rather than looping. That's a game-topology
+//  limit, not a bug. ACCESS + locate + launch + handoff + honest clean only.
 // =====================================================================
 
 // Real on-disk viewer names (lower-case substrings). Mission wording often
-// differs from the filename (mission says 'StudentViewer', disk has
+// differs from the filename (email says 'StudentViewer', disk has
 // 'StudentsViewer'), so match loosely and try several spellings.
 DED_VIEWERS = ["studentsviewer", "studentviewer", "policerecords", "policerecord"]
 // Looser fallback: any .exe whose name hints at a record viewer.
 DED_HINTS = ["viewer", "record"]
 
-// Land a shell on a candidate box the same way 'jump' does - replay cache
-// first (fast on a repeat), then the direct sweep, then the deep pivot - but
-// WITHOUT the local root escalation (the viewer only needs a shell to run).
-// Returns a shell or null.
-dedLandShell = function(pubIp, boxIp)
-    globals.firedNums = {}
-    globals.skippedDetail = []
-    globals.lastMetaInside = null
-    vsh = null
-    // a saved winning lever for this exact box (e.g. a prior jump) - replay just it
-    jc = jumpCachedLever(pubIp, boxIp)
-    if jc != null and jc isa map and jc.hasIndex("act") then
-        if jc.act == "shell" then vsh = jc.sh
-        // jc.act == "done" = a computer/file handle only (no shell) - fall through
+// Candidate staff boxes behind the public router: forwarded LAN IPs first,
+// then un-forwarded devices on the router's own LAN. The DB box is skipped
+// (it's just where the viewer connects). Intrinsics called directly, guarded.
+dedCandidates = function(router, dbLocal)
+    cands = []
+    seen = {}
+    selfIp = router.local_ip
+    ports = used_ports(router)
+    if ports != null and typeof(ports) == "list" then
+        for p in ports
+            if p.is_closed then continue
+            lanip = p.get_lan_ip
+            if lanip == null then continue
+            if lanip == dbLocal then continue
+            if seen.hasIndex(lanip) then continue
+            seen[lanip] = 1
+            cands.push(lanip)
+        end for
     end if
-    if vsh == null then vsh = getVictimShell(pubIp, boxIp)
-    if vsh == null then vsh = deepPivotShell(pubIp, boxIp)
-    return vsh
+    devs = router.devices_lan_ip
+    if devs != null and typeof(devs) == "list" then
+        for d in devs
+            if d == null then continue
+            if d == dbLocal then continue
+            if d == selfIp then continue
+            if seen.hasIndex(d) then continue
+            seen[d] = 1
+            cands.push(d)
+        end for
+    end if
+    return cands
 end function
 
 // Search a held handle's filesystem for a record viewer. Returns the full
-// path of the first match, or "" if none. Reuses findWalk (bounded + the
-// v2.41 direct-intrinsic listing).
+// path of the first match, or "". Works on ANY handle (shell/computer/file)
+// via accFile + the bounded findWalk.
 dedFindViewer = function(acc)
     root = accFile(acc, "/")
     if root == null or not (root isa map) then return ""
@@ -76,7 +95,6 @@ dedFindViewer = function(acc)
     return ""
 end function
 
-// The directory part of a full path (for the cd-into-folder fallback).
 dedDirOf = function(path)
     s = path.lastIndexOf("/")
     if s == null then return "/"
@@ -84,21 +102,36 @@ dedDirOf = function(path)
     return path[:s]
 end function
 
-// The file-name part of a full path.
 dedNameOf = function(path)
     s = path.lastIndexOf("/")
     if s == null then return path
     return path[s + 1:]
 end function
 
-// Best-effort log clean on a box we hold a handle on. Reuses the clean
-// module. Returns the state string ('cleaned' / 'needs_clean' / ...).
+// Land a shell on a box the same way 'jump' does - replay cache first (fast
+// on a repeat), then the direct sweep, then the deep pivot - WITHOUT the
+// local root escalation (the viewer only needs a shell to run). Returns a
+// shell or null.
+dedLandShell = function(pubIp, boxIp)
+    globals.firedNums = {}
+    globals.skippedDetail = []
+    globals.lastMetaInside = null
+    vsh = null
+    jc = jumpCachedLever(pubIp, boxIp)
+    if jc != null and jc isa map and jc.hasIndex("act") then
+        if jc.act == "shell" then vsh = jc.sh
+    end if
+    if vsh == null then vsh = getVictimShell(pubIp, boxIp)
+    if vsh == null then vsh = deepPivotShell(pubIp, boxIp)
+    return vsh
+end function
+
+// Best-effort log clean on a box we hold a handle on, using THAT box's own
+// handle (a root file handle can write /var even with no shell). Returns the
+// state string ('cleaned' / 'needs_clean' / ...).
 dedCleanBox = function(acc, ip, pubIp)
     print("  <color=#55FFFF>" + ip + ":</color> cleaning the log on the way out ...")
-    useAcc = acc
-    ch = cleanHandleFor(ip)
-    if ch != null and ch isa map and ch.hasIndex("acc") and ch.acc != null then useAcc = ch.acc
-    state = cleanMachine(useAcc, ip)
+    state = cleanMachine(acc, ip)
     if pubIp != "" then
         upsertRoute(pubIp, ip, "", [], state, {"type": "record"})
     else
@@ -107,9 +140,26 @@ dedCleanBox = function(acc, ip, pubIp)
     return state
 end function
 
+// Clean each touched box and summarise which wiped vs which need root.
+dedCleanExit = function(touched, pubIp)
+    if touched == null or touched.len == 0 then return
+    print("")
+    print("<color=#55FFFF>log cleanup:</color>")
+    needRoot = []
+    for t in touched
+        state = dedCleanBox(t.acc, t.ip, pubIp)
+        if state != "cleaned" and state != "empty" then needRoot.push(t.ip)
+    end for
+    if needRoot.len > 0 then
+        print("  <color=#FFAA00>log NOT wiped on: " + needRoot.join(", ") + " - the handle held there can't write /var/system.log (needs root). Run 'clean " + needRoot[0] + "' once you hold a root handle there.</color>")
+    else
+        print("  <color=#55FF55>logs cleaned on every box touched.</color>")
+    end if
+end function
+
 doDed = function(pubIp, dbLocal)
     if pubIp == "" then
-        print("<color=#FFAA00>usage: ded <pub> <dbLocal>   (database-edit mission: find the teacher's box, open the record viewer)</color>")
+        print("<color=#FFAA00>usage: ded <pub> <dbLocal>   (database-edit mission: find the staff box, open the record viewer)</color>")
         return
     end if
     tag = dbLocal
@@ -122,86 +172,82 @@ doDed = function(pubIp, dbLocal)
         return
     end if
 
-    // Candidate staff boxes = the LAN IPs the public router forwards to,
-    // minus the DB box itself (the DB is just where the viewer connects).
-    cands = []
-    seen = {}
-    ports = used_ports(router)
-    if ports != null and typeof(ports) == "list" then
-        for p in ports
-            if p.is_closed then continue
-            lanip = p.get_lan_ip
-            if lanip == null then continue
-            if lanip == dbLocal then continue
-            if seen.hasIndex(lanip) then continue
-            seen[lanip] = 1
-            cands.push(lanip)
-        end for
-    end if
-
+    cands = dedCandidates(router, dbLocal)
     if cands.len == 0 then
-        print("  <color=#FFAA00>No forwarded LAN box other than the database to try.</color>")
+        print("  <color=#FFAA00>No LAN box other than the database to try.</color>")
         print("  <color=#888888>The staff box may sit deeper in the LAN. Try 'map " + pubIp + "' to see the devices, then 'ded' again, or 'jump " + pubIp + " <staffLocal>' manually.</color>")
         return
     end if
-
     print("  <color=#888888>candidate staff boxes behind " + pubIp + ": " + cands.join(", ") + "  (the DB " + dbLocal + " is skipped - it's shell-less)</color>")
 
-    // Try each candidate: land a shell, then look for a viewer on it. The
-    // teacher's box is the one that BOTH gives a shell AND hosts the viewer.
-    touched = []        // [{ip, acc}] every box we shelled - cleaned on the way out
+    // PHASE 1: reach each distinct box for real (direct+bounce, verified) and
+    // locate the viewer with whatever handle we land - no shell needed yet.
+    reached = []        // [{ip, acc}] every box we got a handle on - cleaned on the way out
     viewerBox = ""
     viewerPath = ""
     viewerAcc = null
-    viewerShell = null
     for boxIp in cands
-        print("<color=#55FFFF>trying " + boxIp + " as the staff box ...</color>")
-        vsh = dedLandShell(pubIp, boxIp)
-        if vsh == null then
-            print("  <color=#FFAA00>no shell on " + boxIp + " - moving on.</color>")
+        print("<color=#55FFFF>reaching " + boxIp + " ...</color>")
+        a = getAccess(pubIp, boxIp)
+        if a.ok != 1 then
+            print("  <color=#FFAA00>no way onto " + boxIp + " by a single bounce (too deep, or no vuln) - skipping.</color>")
             continue
         end if
-        vc = vsh.host_computer
-        boxHost = boxIp
-        if vc != null and vc.get_name != null then boxHost = boxIp + " (" + vc.get_name + ")"
-        print("  <color=#55FF55>shell on " + boxHost + ".</color>")
-        acc = {"kind": "shell", "val": vsh, "ip": boxIp}
-        globals.lastShell = vsh
-        globals.lastShellIp = boxIp
+        acc = {"kind": a.kind, "val": a.val, "ip": boxIp}
         globals.lastAccess = acc
-        clearShellless(boxIp)
-        touched.push({"ip": boxIp, "acc": acc})
+        if a.kind == "shell" then
+            globals.lastShell = a.val
+            globals.lastShellIp = boxIp
+        end if
+        pr = resolvePriv(acc)
+        print("  <color=#55FF55>" + a.kind + " handle on " + boxIp + " (priv " + pr + ").</color>")
+        reached.push({"ip": boxIp, "acc": acc})
         print("  searching " + boxIp + " for the record viewer ...")
         vp = dedFindViewer(acc)
         if vp != "" then
             viewerBox = boxIp
             viewerPath = vp
             viewerAcc = acc
-            viewerShell = vsh
             print("  <color=#55FF55>found the record viewer: " + vp + "</color>")
             break
         end if
-        print("  <color=#FFAA00>no record viewer on " + boxIp + " - this isn't the staff box.</color>")
+        print("  <color=#FFAA00>no record viewer on " + boxIp + ".</color>")
     end for
 
     if viewerBox == "" then
-        print("<color=#FFAA00>No record viewer found on the staff boxes I could shell.</color>")
-        if touched.len > 0 then
-            print("  <color=#888888>Shelled: " + touched.len + " box(es), none hosting a viewer. It may be deeper in the LAN, or on a box no vuln would shell. Try 'map " + pubIp + "' and 'find StudentsViewer' on a box you can reach.</color>")
+        print("<color=#FFAA00>No record viewer on any box I could reach.</color>")
+        if reached.len > 0 then
+            print("  <color=#888888>Reached " + reached.len + " box(es), none hosting a viewer. It may be a subnet deeper than a single bounce reaches - run 'map " + pubIp + "' to see the path, then 'jump " + pubIp + " <deeperLocal>' to a box further in and 'find StudentsViewer' on it.</color>")
         end if
-        dedCleanExit(touched, pubIp)
+        dedCleanExit(reached, pubIp)
         return
     end if
 
-    // Make the viewer box the held target, then auto-launch the viewer by its
-    // FULL PATH (running the bare name from home gives 'command not found').
-    globals.lastShell = viewerShell
+    // PHASE 2: get a SHELL on the viewer box to launch the viewer. Reuse the
+    // handle if it's already a shell; else land one (direct / deep pivot).
+    sh = null
+    if viewerAcc.kind == "shell" then sh = viewerAcc.val
+    if sh == null then
+        print("<color=#55FFFF>landing a shell on " + viewerBox + " to run the viewer ...</color>")
+        sh = dedLandShell(pubIp, viewerBox)
+    end if
+    if sh == null then
+        print("<color=#FFAA00>Found the viewer on " + viewerBox + ", but no lever here returns a SHELL to launch it.</color>")
+        print("  <color=#888888>You hold a " + viewerAcc.kind + " handle on " + viewerBox + " (priv " + resolvePriv(viewerAcc) + "). This network exposes no shell-returning vuln on the boxes I can reach, so the viewer can't be auto-run. If you later land a shell there (a new vuln or a foothold), run:  launch " + viewerPath + "</color>")
+        dedCleanExit(reached, pubIp)
+        return
+    end if
+
+    // Have a shell - hold the viewer box and auto-launch by FULL PATH (running
+    // the bare name from home gives 'command not found' - full path fixes it).
+    globals.lastShell = sh
     globals.lastShellIp = viewerBox
-    globals.lastAccess = viewerAcc
+    globals.lastAccess = {"kind": "shell", "val": sh, "ip": viewerBox}
+    clearShellless(viewerBox)
     vdir = dedDirOf(viewerPath)
     vname = dedNameOf(viewerPath)
     print("<color=#55FFFF>opening " + vname + " on " + viewerBox + " ...</color>")
-    res = viewerShell.launch(viewerPath, "")
+    res = sh.launch(viewerPath, "")
     if typeof(res) == "string" then
         print("  <color=#FF5555>launch reported: " + res + "</color>")
         print("  <color=#888888>Open it from a shell instead: type 'term', then  cd " + vdir + "  and run  " + vname + "</color>")
@@ -218,23 +264,5 @@ doDed = function(pubIp, dbLocal)
     print("value it asked for, and press save. ReCoil places no edit - the record change")
     print("is your step, the same as it leaves destructive actions to you.")
 
-    // Clean the log on every box we touched on the way out.
-    dedCleanExit(touched, pubIp)
-end function
-
-// Clean each touched box and summarise which wiped vs which need root.
-dedCleanExit = function(touched, pubIp)
-    if touched == null or touched.len == 0 then return
-    print("")
-    print("<color=#55FFFF>log cleanup:</color>")
-    needRoot = []
-    for t in touched
-        state = dedCleanBox(t.acc, t.ip, pubIp)
-        if state != "cleaned" and state != "empty" then needRoot.push(t.ip)
-    end for
-    if needRoot.len > 0 then
-        print("  <color=#FFAA00>log NOT wiped on: " + needRoot.join(", ") + " - the handle held there is guest (can't write /var/system.log). Run 'clean " + needRoot[0] + "' once you hold a root handle there.</color>")
-    else
-        print("  <color=#55FF55>logs cleaned on every box touched.</color>")
-    end if
+    dedCleanExit(reached, pubIp)
 end function
