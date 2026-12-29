@@ -186,6 +186,10 @@ tryLibForVictim = function(mlib, localIp, mode)
         end if
         rt = typeof(res)
         diagResult(mode, pr.zone, res, rt, localIp)
+        // A STRING result = an overflow condition/error ("no root user online" etc). If
+        // the caller flagged which service+version we're firing (globals.edbFireSvc),
+        // learn the gating precondition into the exploit-DB (cross-target memory).
+        if rt == "string" then edbNoteCondition(res)
         if rt == "file" then
             // A file/folder handle - can't check local_ip (a file has none), so
             // it's preferred only below a verified computer/shell. If it can read
@@ -252,6 +256,7 @@ getAccess = function(pubIp, localIp)
     ports = used_ports(router)
     cands = []        // {num, lanip}
     globals.credPorts = []   // scan-style rows for the forwarded ports (for intel)
+    globals.edbFireSvc = null   // which service+version a fire is for (precondition capture)
     if ports != null and typeof(ports) == "list" then
         for p in ports
             if p.is_closed then continue
@@ -310,7 +315,13 @@ getAccess = function(pubIp, localIp)
         if sess == null then continue
         mlib = sess.dump_lib
         if mlib == null then continue
+        if num > 0 then
+            globals.edbFireSvc = edbPortSvc(num)
+        else
+            globals.edbFireSvc = null
+        end if
         r = tryLibForVictim(mlib, localIp, "direct")
+        globals.edbFireSvc = null
         if r == null then continue
         if r.readable then
             print("  <color=#55FF55>" + label + " gave full read access (" + r.kind + ")</color>")
@@ -352,7 +363,15 @@ getAccess = function(pubIp, localIp)
     end for
     for bl in bLibs
         print("  bouncing via " + bl.via + " -> " + localIp + " ...")
+        preBport = 0
+        if bl.via != "kernel router" and bl.via.len > 5 then preBport = bl.via[5:].to_int
+        if preBport > 0 then
+            globals.edbFireSvc = edbPortSvc(preBport)
+        else
+            globals.edbFireSvc = null
+        end if
         r = tryLibForVictim(bl.lib, localIp, "bounce")
+        globals.edbFireSvc = null
         if r == null then continue
         if r.readable then
             print("  <color=#55FF55>bounce via " + bl.via + " reached " + localIp + " with read access (" + r.kind + ")</color>")

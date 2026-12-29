@@ -104,6 +104,7 @@ doSurvey = function(nArg)
             end if
             req = "unreachable"
             tag = ""
+            fwSeen = false
             sess = metax.net_use(ip, num)
             if sess != null then
                 mlib = sess.dump_lib
@@ -112,11 +113,17 @@ doSurvey = function(nArg)
                     libsSeen = libsSeen + 1
                     req = surveyReq(t)
                     tag = "  vulns=" + t.total + " (" + req + ")"
+                    if t.fw > 0 then fwSeen = true
                 end if
             end if
             print("      " + pad("" + num, 6) + pad(svc, 14) + pad(ver, 10) + tag)
             if svc != "?" and svc != "" then
-                edbUpsert(rows, svc, ver, "", "", "", req, "")
+                rrow = edbUpsert(rows, svc, ver, "", "", "", req, "")
+                // recon-observable preconditions: the forwarded port it was seen on, and
+                // whether the lib carries a firewall vuln (attempt-learned ones - a user
+                // online / guest - only come from a real crack's condition string).
+                rrow.port = "" + num
+                if fwSeen then rrow.firewall = "yes"
                 learned = learned + 1
             end if
         end for
