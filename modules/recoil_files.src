@@ -16,6 +16,11 @@
 // current working directory on the target (for ls/cd/pwd/relative paths)
 fcwd = "/"
 
+// interactive browser state (the `browse` window): current dir + the entries
+// shown, aligned 1:1 with the list widget's rows so a selected index maps back.
+brPath = "/"
+brEntries = []
+
 // The machine we currently hold (for display).
 fileTargetTag = function()
     if globals.lastAccess == null then return "(no target)"
@@ -240,4 +245,160 @@ doPut = function(localArg, remoteArg)
     else
         print("  <color=#55FF55>uploaded to " + fileTargetTag() + ":" + remoteFolder + "</color>")
     end if
+end function
+
+// ---------- interactive windowed file browser (`browse` / `tree`) ----------
+// 5hell-style: a keyboard-navigable LIST of the current dir (folders then files,
+// with perms + [bin]), a content pane (textarea), and buttons to Open (enter a
+// folder / show a file), go Up, View/Cat the selected file, Refresh, Close. Uses
+// ReCoil's single window. Works on ANY held handle (computer/shell/file) via
+// accFile. READ-ONLY: no delete/rename/write - deletion stays a human step via
+// term where a shell exists. Reuses filePerm + the v2.41 direct-intrinsic pattern.
+
+brParent = function(p)
+    if p == "/" or p == "" then return "/"
+    i = p.len - 1
+    while i >= 0 and p[i] != "/"
+        i = i - 1
+    end while
+    if i <= 0 then return "/"
+    return p[:i]
+end function
+
+brJoin = function(base, name)
+    if base == "/" then return "/" + name
+    return base + "/" + name
+end function
+
+// Build the list rows for a path and fill globals.brEntries (aligned 1:1 with the
+// returned string list). Returns null if the path can't be opened at all.
+brBuildItems = function(path)
+    node = accFile(globals.lastAccess, path)
+    if node == null or not (node isa map) then return null
+    globals.brEntries = []
+    items = []
+    if path != "/" then
+        globals.brEntries.push({"kind": "up", "name": "..", "path": brParent(path)})
+        items.push("[..]  up a level")
+    end if
+    gf = node.get_folders
+    if gf isa list then
+        for d in gf
+            if d == null or not (d isa map) then continue
+            if items.len >= 100 then break
+            nm = d.name
+            if nm == null then nm = "?"
+            globals.brEntries.push({"kind": "folder", "name": nm, "path": brJoin(path, nm)})
+            items.push(pad(filePerm(d), 4) + " " + nm + "/")
+        end for
+    end if
+    ff = node.get_files
+    if ff isa list then
+        for f in ff
+            if f == null or not (f isa map) then continue
+            if items.len >= 100 then break
+            nm = f.name
+            if nm == null then nm = "?"
+            tag = ""
+            if f.is_binary then tag = "  [bin]"
+            globals.brEntries.push({"kind": "file", "name": nm, "path": brJoin(path, nm), "node": f})
+            items.push(pad(filePerm(f), 4) + " " + nm + tag)
+        end for
+    end if
+    if items.len == 0 then items.push("(empty, or listing not permitted here)")
+    return items
+end function
+
+// Content of the selected entry for the view pane (capped for the textarea).
+brView = function(entry)
+    if entry == null then return "(select an entry, then View/Cat)"
+    if entry.kind == "up" then return "(.. - press Open to go up a level)"
+    if entry.kind == "folder" then return "(" + entry.name + "/ is a folder - press Open to enter it)"
+    node = null
+    if entry.hasIndex("node") then node = entry.node
+    if node == null then node = accFile(globals.lastAccess, entry.path)
+    if node == null or not (node isa map) then return "(can't open " + entry.path + ")"
+    if node.has_permission("r") != 1 then return "(no read permission on " + entry.name + " - try a higher-priv handle via jump/setpass)"
+    if node.is_binary then return "(" + entry.name + " is a BINARY file - not shown; 'get' it from a shell handle for the bytes)"
+    c = node.get_content
+    if c == null then c = ""
+    if c.len > 1800 then return c[:1800] + char(10) + "... [truncated at 1800 of " + c.len + " chars; use 'cat " + entry.path + "' in the terminal for the rest]"
+    return c
+end function
+
+doBrowse = function(pathArg)
+    if globals.lastAccess == null then
+        print("<color=#FF5555>no target held - land access first (creds/jump/root/setpass), then browse.</color>")
+        return
+    end if
+    start = filePathResolve(pathArg)
+    items = brBuildItems(start)
+    if items == null then
+        print("<color=#FFAA00>can't open " + start + " on " + fileTargetTag() + " (no access, or it doesn't exist).</color>")
+        return
+    end if
+    globals.brPath = start
+    win = create_window("ReCoil browse - " + fileTargetTag(), 720, 560)
+    if win == null then
+        print("<color=#FFAA00>couldn't open a window (one already open, or inside an ssh process). The terminal 'ls'/'cd'/'cat' still work.</color>")
+        return
+    end if
+    win.show
+    lblPath = win.add_label("brp", "<b>" + fileTargetTag() + "</b>:" + globals.brPath)
+    lst = win.add_list("brlist", items, 0, 14)
+    row = win.add_row("brbtns")
+    row.add_button("bOpen", "Open")
+    row.add_button("bUp", "Up ..")
+    row.add_button("bView", "View/Cat")
+    row.add_button("bRefresh", "Refresh")
+    row.add_button("bClose", "Close")
+    win.add_label("vlbl", "<color=#888888>content (View/Cat a file):</color>")
+    view = win.add_textarea("brview", "", 12)
+    selIdx = 0
+    while true
+        ev = win.wait_event
+        if ev == null then continue
+        if ev.type == "close" then return
+        if ev.values != null and ev.values isa map and ev.values.hasIndex("brlist") then
+            sv = ev.values["brlist"]
+            if sv != null then selIdx = sv
+        end if
+        if ev.type == "click" and ev.id == "bClose" then
+            win.close
+            return
+        end if
+        entry = null
+        if selIdx != null and selIdx >= 0 and selIdx < globals.brEntries.len then entry = globals.brEntries[selIdx]
+        if ev.type == "click" and ev.id == "bUp" then
+            newp = brParent(globals.brPath)
+            it = brBuildItems(newp)
+            if it != null then
+                globals.brPath = newp
+                lst.set_items(it)
+                lblPath.set_text("<b>" + fileTargetTag() + "</b>:" + globals.brPath)
+                view.set_value("")
+            end if
+        else if ev.type == "click" and ev.id == "bRefresh" then
+            it = brBuildItems(globals.brPath)
+            if it != null then lst.set_items(it)
+        else if ev.type == "click" and ev.id == "bOpen" then
+            if entry == null then
+                view.set_value("(select an entry first)")
+            else if entry.kind == "up" or entry.kind == "folder" then
+                it = brBuildItems(entry.path)
+                if it == null then
+                    view.set_value("(can't open " + entry.path + " - no access)")
+                else
+                    globals.brPath = entry.path
+                    lst.set_items(it)
+                    lblPath.set_text("<b>" + fileTargetTag() + "</b>:" + globals.brPath)
+                    view.set_value("")
+                end if
+            else
+                view.set_value(brView(entry))
+            end if
+        else if ev.type == "click" and ev.id == "bView" then
+            view.set_value(brView(entry))
+        end if
+    end while
 end function

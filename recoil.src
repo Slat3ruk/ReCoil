@@ -53,7 +53,7 @@
 //
 // =====================================================================
 
-RECOIL_VERSION = "2.42"
+RECOIL_VERSION = "2.43"
 
 // ---------- command-line arguments (handled BEFORE loading libs) ----------
 arg0 = ""
@@ -80,6 +80,7 @@ if arg0 == "-h" or arg0 == "--help" or arg0 == "-help" or arg0 == "help" then
     print("                                 the victim shell ReCoil holds (drops you in).")
     print("  ls [path]   cd [path]   pwd    Browse the held target's filesystem.")
     print("  cat <path>                     Read a file's content (any handle; also read/view).")
+    print("  browse [path]                  Interactive file browser window (also tree).")
     print("  get <remote> [localFolder]     Download a file from the target (scp).")
     print("  put <local> [remoteFolder]     Upload a file to the target (scp).")
     print("  intel <pubIp> <localIp>        Collate a recon report (host, access, ports,")
@@ -219,6 +220,7 @@ while true
         print("                                the victim shell ReCoil holds (ReCoil exits into it)")
         print("  ls [path] / cd [path] / pwd  browse the held target's filesystem")
         print("  cat <path>                   read a file's content to screen (any handle; also read/view)")
+        print("  browse [path]                interactive file-browser window - navigate + View/Cat (also tree)")
         print("                                (works on any held handle; no args = current dir)")
         print("  get <remote> [localFolder]   download a file from the target (scp; needs a shell)")
         print("  put <local> [remoteFolder]   upload a file to the target (scp; e.g. your kit)")
@@ -487,6 +489,10 @@ while true
         p = ""
         if tok.len >= 2 then p = line[line.indexOf(" ") + 1:].trim
         doCat(p)
+    else if cmd == "browse" or cmd == "tree" then
+        p = ""
+        if tok.len >= 2 then p = line[line.indexOf(" ") + 1:].trim
+        doBrowse(p)
     else if cmd == "get" or cmd == "download" then
         if tok.len < 2 then
             print("usage: get <remotePath> [localFolder]")
