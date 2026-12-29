@@ -199,6 +199,7 @@ jumpCachedLever = function(pub, local)
     stashGoAccess(res, local)
     if globals.winLever != null then upsertRoute(pub, local, "", [], "", {"win": encWin(globals.winLever)})
     if res.acc != null and res.acc.kind == "shell" and res.acc.ip == local then
+        clearShellless(local)
         print("  <color=#55FF55>  cached way in re-held a shell on " + local + " - escalating with it.</color>")
         return {"act": "shell", "sh": res.acc.val}
     end if
@@ -206,6 +207,7 @@ jumpCachedLever = function(pub, local)
     if res.acc != null then k = res.acc.kind
     rd = ""
     if res.victimRead != null then rd = " (reads passwd)"
+    markShellless(local)   // the saved winning lever is a computer/file, not a shell
     print("  <color=#55FF55>  cached way in re-held a " + k + " on " + local + rd + " - held for creds/clean/intel (this victim exposes no shell to us).</color>")
     return {"act": "done"}
 end function

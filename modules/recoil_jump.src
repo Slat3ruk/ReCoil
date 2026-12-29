@@ -939,6 +939,9 @@ doJump = function(pubIp, localIp, wantUser)
         vsh = deepPivotShell(pubIp, localIp)
     end if
     if vsh == null then
+        tgtIp = localIp
+        if tgtIp == "" then tgtIp = pubIp
+        markShellless(tgtIp)   // no shell by direct OR deep pivot - term/root/pivot now fast-fail here
         print("  <color=#FFAA00>Couldn't get a SHELL on the victim, direct or via the deep pivot.</color>")
         print("  <color=#888888>No shell-returning vuln. Before the password-reset lever, trying the *-arg vulns WITH the LAN IP (a computer exploit wants it) ...</color>")
         printSkipped()
@@ -949,6 +952,7 @@ doJump = function(pubIp, localIp, wantUser)
         if globals.winLever != null then upsertRoute(pubIp, localIp, "", [], "", {"win": encWin(globals.winLever)})
         return
     end if
+    clearShellless(localIp)   // a shell DID land here - clear any stale shell-less mark
     vc = vsh.host_computer
     if vc == null then
         print("  <color=#FF5555>shell has no host_computer - can't proceed.</color>")
