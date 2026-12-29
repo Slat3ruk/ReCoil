@@ -709,8 +709,8 @@ argProbe = function(pubIp, localIp)
     onVictim = 0        // usable handles that landed ON the victim (local_ip match)
     elsewhereHits = 0   // usable computer/shell on a DIFFERENT machine (wrong box)
     unverifHits = 0     // usable file handle, no local_ip - can't prove it's the victim
-    best = null         // victim-matching handle only
-    bestReadable = null
+    best = null         // best victim-matching handle (shell>computer>file, readable preferred)
+    bestScore = -1
     seenZone = {}
     for L in libs
         if budget <= 0 then break
@@ -729,10 +729,16 @@ argProbe = function(pubIp, localIp)
             print("  <color=#888888>    [" + L.src + "] '" + pr.zone + "' + " + localIp + " => " + info.txt + "</color>" + rawtxt)
             if info.useful then
                 if info.onVictim then
-                    // a verified victim handle - the real route in
+                    // a verified victim handle - the real route in. Keep the BEST:
+                    // a shell (so `term` works) over a computer over a file, and a
+                    // passwd-reader over one that can't read, so we don't discard a
+                    // shell just because a computer came back later in the sweep.
                     onVictim = onVictim + 1
-                    if best == null then best = info.acc
-                    if info.readsPasswd and bestReadable == null then bestReadable = info.acc
+                    sc = handleScore(info.acc, info.readsPasswd)
+                    if sc > bestScore then
+                        bestScore = sc
+                        best = info.acc
+                    end if
                 else if info.verifiable then
                     // computer/shell, but NOT the victim (e.g. the foothold) - never stash
                     elsewhereHits = elsewhereHits + 1
@@ -744,11 +750,16 @@ argProbe = function(pubIp, localIp)
         end for
     end for
     final = best
-    if bestReadable != null then final = bestReadable
     print("  <color=#888888>  optArg probe: fired " + tried + " - on-victim " + onVictim + ", other-machine " + elsewhereHits + ", unverifiable-file " + unverifHits + ".</color>")
     if final != null then
         globals.lastAccess = final
-        print("  <color=#55FF55>  optArg ROUTE IN (machine-verified): a *-arg vuln returned access ON the victim " + localIp + " (priv " + resolvePriv(final) + ") - stashed as lastAccess. Now try 'creds " + pubIp + " " + localIp + "' (read passwd) or, if root, 'nuke'.</color>")
+        if final.kind == "shell" then
+            globals.lastShell = final.val
+            globals.lastShellIp = localIp
+        end if
+        nextHint = "Now try 'creds " + pubIp + " " + localIp + "' (read passwd) or, if root, 'nuke'."
+        if final.kind == "shell" then nextHint = "It's a SHELL on the victim - run 'term' to drop into a terminal there, or 'creds " + pubIp + " " + localIp + "' to read passwd."
+        print("  <color=#55FF55>  optArg ROUTE IN (machine-verified): a *-arg vuln returned a " + final.kind + " ON the victim " + localIp + " (priv " + resolvePriv(final) + ") - stashed as lastAccess. " + nextHint + "</color>")
         return final
     end if
     // Nothing landed on the victim. Be honest about what we DID get.
