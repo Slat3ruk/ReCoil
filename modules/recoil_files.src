@@ -1,0 +1,191 @@
+
+// ---------- file operations on the held target (browse + scp) --------
+// Works on the handle ReCoil already holds (globals.lastAccess: a shell /
+// computer / file handle on the verified victim). BROWSE (ls / cd / pwd) works
+// on ANY handle via accFile. GET / PUT use scp (a SHELL method), so they need a
+// SHELL on the target - a bare computer/file handle can't scp. This is file
+// TRANSFER + LISTING on a machine ReCoil already accessed: NO privilege
+// escalation, NO boot/corruption, nothing destructive.
+//
+// scp (API doc): callerShell.scp(sourceFile, destFolder, remoteShell) reads
+// sourceFile on the CALLER's machine and writes it into destFolder on
+// remoteShell's machine. So:
+//   DOWNLOAD (target -> us):  targetShell.scp(remotePath, localFolder, get_shell)
+//   UPLOAD   (us -> target):  get_shell.scp(localPath, remoteFolder, targetShell)
+
+// current working directory on the target (for ls/cd/pwd/relative paths)
+fcwd = "/"
+
+// The machine we currently hold (for display).
+fileTargetTag = function()
+    if globals.lastAccess == null then return "(no target)"
+    if globals.lastAccess isa map and globals.lastAccess.hasIndex("ip") then return globals.lastAccess.ip
+    return "?"
+end function
+
+// rwx string for a file/folder node (guarded; "???" if unknown).
+filePerm = function(node)
+    if node == null or not (node isa map) or not node.hasIndex("has_permission") then return "???"
+    s = ""
+    if node.has_permission("r") == 1 then s = s + "r" else s = s + "-"
+    if node.has_permission("w") == 1 then s = s + "w" else s = s + "-"
+    if node.has_permission("x") == 1 then s = s + "x" else s = s + "-"
+    return s
+end function
+
+printFileRow = function(f)
+    if f == null or not (f isa map) then return
+    nm = "?"
+    if f.hasIndex("name") then nm = f.name
+    extra = ""
+    if f.hasIndex("is_binary") and f.is_binary then extra = "  [bin]"
+    print("  <color=#CCCCCC>" + pad(filePerm(f), 4) + " " + nm + extra + "</color>")
+end function
+
+// Resolve a path argument against the current target cwd (globals.fcwd),
+// normalising "." and "..". Returns an absolute path string.
+filePathResolve = function(arg)
+    if arg == null then arg = ""
+    arg = arg.trim
+    if arg == "" then return globals.fcwd
+    base = arg
+    if arg[0] != "/" then
+        if globals.fcwd == "/" then base = "/" + arg else base = globals.fcwd + "/" + arg
+    end if
+    stack = []
+    for p in base.split("/")
+        if p == "" or p == "." then continue
+        if p == ".." then
+            if stack.len > 0 then stack.pop
+        else
+            stack.push(p)
+        end if
+    end for
+    if stack.len == 0 then return "/"
+    return "/" + stack.join("/")
+end function
+
+doPwd = function()
+    if globals.lastAccess == null then
+        print("<color=#FFAA00>no target held - nothing to browse yet.</color>")
+        return
+    end if
+    print("<color=#888888>" + fileTargetTag() + ":" + globals.fcwd + "</color>")
+end function
+
+doLs = function(pathArg)
+    if globals.lastAccess == null then
+        print("<color=#FF5555>no target held - land access first (creds/jump/root/setpass), then browse.</color>")
+        return
+    end if
+    path = filePathResolve(pathArg)
+    node = accFile(globals.lastAccess, path)
+    if node == null or not (node isa map) then
+        print("<color=#FFAA00>can't open " + path + " on " + fileTargetTag() + " (no access, or it doesn't exist).</color>")
+        return
+    end if
+    if node.hasIndex("is_folder") and not node.is_folder then
+        // it's a single file - show its own row
+        print("<color=#55FFFF>" + fileTargetTag() + ":" + path + "</color>")
+        printFileRow(node)
+        return
+    end if
+    print("<color=#55FFFF>" + fileTargetTag() + ":" + path + "</color>")
+    folders = []
+    files = []
+    if node.hasIndex("get_folders") and node.get_folders isa list then folders = node.get_folders
+    if node.hasIndex("get_files") and node.get_files isa list then files = node.get_files
+    if folders.len == 0 and files.len == 0 then
+        print("  <color=#888888>(empty, or listing not permitted here)</color>")
+        return
+    end if
+    for d in folders
+        if d == null or not (d isa map) then continue
+        nm = "?"
+        if d.hasIndex("name") then nm = d.name
+        print("  <color=#55AAFF>" + pad(filePerm(d), 4) + " " + nm + "/</color>")
+    end for
+    for f in files
+        printFileRow(f)
+    end for
+end function
+
+doCd = function(pathArg)
+    if globals.lastAccess == null then
+        print("<color=#FF5555>no target held - land access first, then browse.</color>")
+        return
+    end if
+    path = filePathResolve(pathArg)
+    node = accFile(globals.lastAccess, path)
+    if node == null or not (node isa map) then
+        print("<color=#FFAA00>no such path on " + fileTargetTag() + ": " + path + "</color>")
+        return
+    end if
+    if node.hasIndex("is_folder") and not node.is_folder then
+        print("<color=#FFAA00>not a folder: " + path + "</color>")
+        return
+    end if
+    globals.fcwd = path
+    print("<color=#888888>" + fileTargetTag() + ":" + globals.fcwd + "</color>")
+end function
+
+// DOWNLOAD a file from the target to our own machine (scp). Needs a SHELL.
+doGet = function(remoteArg, localArg)
+    acc = globals.lastAccess
+    if acc == null then
+        print("<color=#FF5555>no target held - land access first.</color>")
+        return
+    end if
+    if acc.kind != "shell" then
+        print("<color=#FFAA00>download needs a SHELL on the target (scp is a shell method); you hold a '" + acc.kind + "' handle.</color>")
+        print("  <color=#888888>run jump / root / setpass to land a shell, then 'get' again.</color>")
+        return
+    end if
+    remotePath = filePathResolve(remoteArg)
+    localFolder = home_dir
+    if localArg != null and localArg.trim != "" then localFolder = localArg.trim
+    tsh = acc.val
+    print("<color=#55FFFF>get " + fileTargetTag() + ":" + remotePath + "  ->  " + localFolder + "</color>")
+    res = tsh.scp(remotePath, localFolder, get_shell)
+    if typeof(res) == "string" then
+        print("  <color=#FF5555>scp failed: " + res + "</color>")
+    else
+        print("  <color=#55FF55>downloaded to " + localFolder + "</color>")
+    end if
+end function
+
+// UPLOAD a file from our machine to the target (scp). Needs a SHELL. Generic -
+// use it for any file (a mission deliverable, or your own kit / metaxploit.so).
+doPut = function(localArg, remoteArg)
+    acc = globals.lastAccess
+    if acc == null then
+        print("<color=#FF5555>no target held - land access first.</color>")
+        return
+    end if
+    if acc.kind != "shell" then
+        print("<color=#FFAA00>upload needs a SHELL on the target (scp is a shell method); you hold a '" + acc.kind + "' handle.</color>")
+        print("  <color=#888888>run jump / root / setpass to land a shell, then 'put' again.</color>")
+        return
+    end if
+    if localArg == null or localArg.trim == "" then
+        print("usage: put <localPath> [remoteFolder]")
+        return
+    end if
+    localPath = localArg.trim
+    remoteFolder = globals.fcwd
+    if remoteArg != null and remoteArg.trim != "" then remoteFolder = filePathResolve(remoteArg)
+    lc = get_shell.host_computer
+    lf = lc.File(localPath)
+    if lf == null then
+        print("  <color=#FF5555>local file not found: " + localPath + "</color>")
+        return
+    end if
+    tsh = acc.val
+    print("<color=#55FFFF>put " + localPath + "  ->  " + fileTargetTag() + ":" + remoteFolder + "</color>")
+    res = get_shell.scp(localPath, remoteFolder, tsh)
+    if typeof(res) == "string" then
+        print("  <color=#FF5555>scp failed: " + res + "</color>")
+    else
+        print("  <color=#55FF55>uploaded to " + fileTargetTag() + ":" + remoteFolder + "</color>")
+    end if
+end function
