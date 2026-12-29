@@ -44,7 +44,7 @@
 //  manual is ground truth. scan/ports use already-proven APIs.
 // =====================================================================
 
-RECOIL_VERSION = "2.2"
+RECOIL_VERSION = "2.3"
 
 // ---------- command-line arguments (handled BEFORE loading libs) ----------
 arg0 = ""
@@ -187,35 +187,61 @@ scanPairs = function(mlib)
     return pairs
 end function
 
-// Direct overflow: return {kind, val} for the first pair that lands an object.
-exploitLib = function(mlib)
+// True if comp can READ /etc/passwd - what creds actually needs (different
+// vulns grant different users; only some can read it).
+canReadPasswd = function(comp)
+    if comp == null then return false
+    f = comp.File("/etc/passwd")
+    if f == null then return false
+    if f.is_binary then return false
+    if f.has_permission("r") != 1 then return false
+    return true
+end function
+
+resultComputer = function(res, rt)
+    if rt == "computer" then return res
+    if rt == "shell" then return res.host_computer
+    return null
+end function
+
+// Try EVERY vuln in one metaLib and keep the BEST access. mode "direct" =
+// overflow(addr,zone) (the machine itself); mode "bounce" = overflow(addr,zone,
+// localIp) (a device behind it). Returns the first access that can READ
+// /etc/passwd; else the best shell/computer found (readable=false); else null.
+tryLibForVictim = function(mlib, localIp, mode)
+    fallback = null
     for pr in scanPairs(mlib)
-        res = mlib.overflow(pr.addr, pr.zone)
+        if mode == "bounce" then
+            res = mlib.overflow(pr.addr, pr.zone, localIp)
+        else
+            res = mlib.overflow(pr.addr, pr.zone)
+        end if
         rt = typeof(res)
-        if rt == "shell" or rt == "computer" or rt == "file" then
-            return {"kind": rt, "val": res}
+        if rt != "shell" and rt != "computer" and rt != "file" then continue
+        comp = resultComputer(res, rt)
+        if localIp != "" then
+            if comp == null then continue
+            if comp.local_ip != localIp then continue   // wrong machine
+        end if
+        if canReadPasswd(comp) then
+            return {"kind": rt, "val": res, "readable": true}
+        end if
+        // remember the best non-reading handle (prefer a shell over a computer)
+        if comp != null then
+            if fallback == null then
+                fallback = {"kind": rt, "val": res, "readable": false}
+            else if rt == "shell" and fallback.kind != "shell" then
+                fallback = {"kind": rt, "val": res, "readable": false}
+            end if
         end if
     end for
-    return null
+    return fallback
 end function
 
-// Bounce: overflow with lanIp as the 3rd arg to reach a device BEHIND mlib's
-// host (through the router/foothold). Return {kind, val} only if it lands on
-// the machine whose local IP == lanIp.
-bounceLib = function(mlib, lanIp)
-    for pr in scanPairs(mlib)
-        res = mlib.overflow(pr.addr, pr.zone, lanIp)
-        rt = typeof(res)
-        if rt != "computer" and rt != "shell" then continue
-        c = res
-        if rt == "shell" then c = res.host_computer
-        if c != null and c.local_ip == lanIp then return {"kind": rt, "val": res}
-    end for
-    return null
-end function
-
-// Land access behind pubIp, on the machine whose local IP == localIp
-// (when localIp is given). Returns {ok:1, kind, val} or {ok:0, msg}.
+// Land access behind pubIp on the machine whose local IP == localIp, keeping the
+// BEST access (one that can read /etc/passwd if any exists - it keeps going
+// through every vuln and every entry service). Returns {ok, kind, val, readable}
+// or {ok:0, msg}.
 getAccess = function(pubIp, localIp)
     router = get_router(pubIp)
     if router == null then return {"ok": 0, "msg": "No route to " + pubIp + "."}
@@ -228,10 +254,10 @@ getAccess = function(pubIp, localIp)
         end for
     end if
 
+    best = null
+
     directPorts = []
     if localIp != "" then
-        // Show the forward map, then try only ports that point at the target
-        // (or whose destination is unknown) so we never land on the wrong box.
         print("  forwarded ports on " + pubIp + ":")
         for c in cands
             dst = c.lanip
@@ -244,11 +270,11 @@ getAccess = function(pubIp, localIp)
             if c.lanip == localIp then directPorts.push(c)
         end for
         for c in cands
-            if c.lanip == null then directPorts.push(c)   // unknown dest, try after
+            if c.lanip == null then directPorts.push(c)
         end for
     else
         directPorts = cands
-        directPorts.push({"num": 0, "lanip": null})   // kernel router fallback
+        directPorts.push({"num": 0, "lanip": null})
     end if
 
     // Stage 1: direct exploit on a forwarded port (or any port when no localIp).
@@ -261,26 +287,23 @@ getAccess = function(pubIp, localIp)
         if sess == null then continue
         mlib = sess.dump_lib
         if mlib == null then continue
-        hit = exploitLib(mlib)
-        if hit == null then continue
-        rcomp = accessComputer(hit)
-        if localIp != "" and rcomp != null then
-            lip = rcomp.local_ip
-            if lip != localIp then
-                print("  <color=#FFAA00>landed on " + lip + ", not " + localIp + " - wrong machine, skipping</color>")
-                continue
-            end if
+        r = tryLibForVictim(mlib, localIp, "direct")
+        if r == null then continue
+        if r.readable then
+            print("  <color=#55FF55>" + label + " gave full read access (" + r.kind + ")</color>")
+            return {"ok": 1, "kind": r.kind, "val": r.val, "readable": true}
         end if
-        print("  <color=#55FF55>exploit landed via " + label + " (" + hit.kind + ")</color>")
-        return {"ok": 1, "kind": hit.kind, "val": hit.val}
+        if best == null then best = r
+        print("  <color=#FFAA00>" + label + " gave limited access - trying for better ...</color>")
     end for
 
     if localIp == "" then
+        if best != null then return {"ok": 1, "kind": best.kind, "val": best.val, "readable": best.readable}
         return {"ok": 0, "msg": "No working exploit found on " + pubIp + "."}
     end if
 
-    // Stage 2: BOUNCE - no forwarded port points at the victim. Reach it THROUGH
-    // the public router's lib and each forwarded service's lib (overflow 3rd arg).
+    // Stage 2: BOUNCE through the public router's lib and each service lib - try
+    // them all, keeping the best (a readable access ends the search early).
     print("  no direct forward to " + localIp + " - bouncing through the foothold...")
     bLibs = []
     s0 = metax.net_use(pubIp, 0)
@@ -296,12 +319,19 @@ getAccess = function(pubIp, localIp)
     end for
     for bl in bLibs
         print("  bouncing via " + bl.via + " -> " + localIp + " ...")
-        hit = bounceLib(bl.lib, localIp)
-        if hit != null then
-            print("  <color=#55FF55>bounce reached " + localIp + " (" + hit.kind + ")</color>")
-            return {"ok": 1, "kind": hit.kind, "val": hit.val}
+        r = tryLibForVictim(bl.lib, localIp, "bounce")
+        if r == null then continue
+        if r.readable then
+            print("  <color=#55FF55>bounce via " + bl.via + " reached " + localIp + " with read access (" + r.kind + ")</color>")
+            return {"ok": 1, "kind": r.kind, "val": r.val, "readable": true}
         end if
+        if best == null then best = r
+        print("  <color=#FFAA00>" + bl.via + " reached " + localIp + " but only limited access - trying more ...</color>")
     end for
+
+    if best != null then
+        return {"ok": 1, "kind": best.kind, "val": best.val, "readable": false}
+    end if
     return {"ok": 0, "msg": "Couldn't reach " + localIp + " by a single bounce - it's likely 2+ hops deep. Run 'map " + pubIp + "' to see the path; a multi-hop pivot is the next build."}
 end function
 
@@ -331,8 +361,8 @@ parsePasswd = function(content)
 end function
 
 // Show recovered creds in a window to read off for the mission.
-showCredsWindow = function(ip, creds, reply)
-    win = create_window("ReCoil - credentials @ " + ip, 460, 380)
+showCredsWindow = function(ip, creds, reply, wantUser)
+    win = create_window("ReCoil - credentials @ " + ip, 460, 400)
     if win == null then
         // no window (e.g. inside an ssh encryption process) - fall back to terminal
         print("Recovered credentials:")
@@ -344,19 +374,29 @@ showCredsWindow = function(ip, creds, reply)
     col = win.add_column("cCreds")
     col.add_label("lHdr", "Recovered from " + ip + "  (" + creds.len + " user(s))")
     if reply != "" then
-        col.add_label("lReply", "Mission reply (user + password):")
+        rLbl = "Any-user mission - reply with this line:"
+        if wantUser != "" then rLbl = "Mission names '" + wantUser + "' - reply with this line:"
+        col.add_label("lReply", rLbl)
         col.add_input("iReply", reply, 0)   // selectable field, easy to copy
+        if wantUser == "" then
+            col.add_label("lNote", "Named mission? Use that user's line from the list below instead.")
+        end if
+    else if wantUser != "" then
+        col.add_label("lReply", "Mission user '" + wantUser + "' not usable here - check the list below.")
     end if
     col.add_label("lList", "All users on this machine:")
     i = 0
     for c in creds
         shown = c.pass
         if shown == "" then shown = "<not deciphered>"
-        col.add_label("l" + i, "  " + c.user + "  :  " + shown)
+        star = ""
+        if wantUser != "" and c.user == wantUser then star = "   (mission user)"
+        col.add_label("l" + i, "  " + c.user + "  :  " + shown + star)
         i = i + 1
         if i >= 32 then break   // widget budget
     end for
     btnClose = col.add_button("bClose", "Close")
+    print("  <color=#888888>(the ReCoil prompt is paused - CLOSE this window to carry on; don't Ctrl+C)</color>")
     win.show
     while true
         ev = win.wait_event
@@ -389,27 +429,29 @@ doCreds = function(pubIp, localIp, wantUser)
     end if
     shownIp = localIp
     if shownIp == "" then shownIp = pubIp
+    // Always keep the handle so 'clean' / escalation can reuse it, even if it
+    // can't read passwd.
     globals.lastAccess = {"kind": acc.kind, "val": acc.val, "ip": shownIp}
     if acc.kind == "shell" then
         globals.lastShell = acc.val
         globals.lastShellIp = shownIp
     end if
+    // getAccess already tried EVERY vuln and entry service for one that can read
+    // /etc/passwd. If none could, we hold only a limited login (e.g. guest).
+    if not acc.readable then
+        print("  <color=#FFAA00>Best access on " + shownIp + " is a limited " + acc.kind + " that can't read /etc/passwd.</color>")
+        print("  <color=#FFAA00>No vuln here granted a passwd-reading user - this one needs root/privilege escalation.</color>")
+        print("  <color=#888888>The access is held: try 'clean' here, or the priv-esc step when it lands.</color>")
+        return
+    end if
     pf = rcomp.File("/etc/passwd")
     if pf == null then
-        print("  <color=#FF5555>/etc/passwd not found or no access (may need root).</color>")
-        return
-    end if
-    if pf.is_binary then
-        print("  <color=#FF5555>/etc/passwd is binary/unreadable here.</color>")
-        return
-    end if
-    if not pf.has_permission("r") then
-        print("  <color=#FFAA00>No read access to /etc/passwd on this login - needs root/priv-esc (future module).</color>")
+        print("  <color=#FF5555>/etc/passwd vanished after landing - try creds again.</color>")
         return
     end if
     content = pf.get_content
     if content == null or typeof(content) != "string" then
-        print("  <color=#FF5555>Couldn't read /etc/passwd (no read access - may need root).</color>")
+        print("  <color=#FF5555>Couldn't read /etc/passwd (lost access - try creds again).</color>")
         return
     end if
     entries = parsePasswd(content)
@@ -417,28 +459,47 @@ doCreds = function(pubIp, localIp, wantUser)
         print("  <color=#FFAA00>/etc/passwd had no parseable entries.</color>")
         return
     end if
+    // Decipher EVERY user so the full list is visible (named missions need a
+    // specific user's line, not just the first).
     creds = []
-    firstGood = null
+    userFound = false
     for e in entries
-        if wantUser != "" and e.user != wantUser then continue
         pw = crypto.decipher(e.hash)
         if pw == null or typeof(pw) != "string" then pw = ""
         creds.push({"user": e.user, "pass": pw})
-        if firstGood == null and pw != "" then firstGood = {"user": e.user, "pass": pw}
+        if e.user == wantUser then userFound = true
         marker = pw
         if marker == "" then marker = "<not deciphered>"
-        print("  " + pad(e.user, 16) + " " + marker)
+        tag = ""
+        if wantUser != "" and e.user == wantUser then tag = "   <- mission user"
+        print("  " + pad(e.user, 16) + " " + marker + tag)
     end for
-    if creds.len == 0 then
-        print("  <color=#FFAA00>No matching user '" + wantUser + "' in /etc/passwd.</color>")
-        return
-    end if
+    // Choose the suggested reply line.
     reply = ""
-    if firstGood != null then
-        reply = firstGood.user + " " + firstGood.pass
-        print("  <color=#55FF55>Reply (one login is enough): " + reply + "</color>")
+    namedMissing = false
+    if wantUser != "" then
+        for c in creds
+            if c.user == wantUser and c.pass != "" then reply = c.user + " " + c.pass
+        end for
+        if reply == "" then namedMissing = true
+    else
+        for c in creds
+            if reply == "" and c.pass != "" then reply = c.user + " " + c.pass
+        end for
     end if
-    showCredsWindow(shownIp, creds, reply)
+    if namedMissing then
+        if userFound then
+            print("  <color=#FF5555>Mission user '" + wantUser + "' is here but its password didn't decipher.</color>")
+        else
+            print("  <color=#FF5555>Mission user '" + wantUser + "' is NOT on " + shownIp + " - wrong machine, or the name differs.</color>")
+        end if
+    else if wantUser != "" then
+        print("  <color=#55FF55>Reply (mission names " + wantUser + "): " + reply + "</color>")
+    else if reply != "" then
+        print("  <color=#55FF55>Reply (any-user mission): " + reply + "</color>")
+        print("  <color=#888888>If the mission names a specific user, reply with THAT user's line above - not this one.</color>")
+    end if
+    showCredsWindow(shownIp, creds, reply, wantUser)
     print("  <color=#55FF55>done - " + creds.len + " credential(s).</color>")
 end function
 
@@ -545,20 +606,25 @@ cleanMachine = function(comp, label)
         return
     end if
     // Show what's there first, so one run reveals what a bounce leaves behind.
-    before = ""
-    if not lf.is_binary and lf.has_permission("r") then
+    // Tell an empty log apart from one we simply can't read.
+    readable = (not lf.is_binary) and (lf.has_permission("r") == 1)
+    if not readable then
+        reason = "no read access"
+        if lf.is_binary then reason = "binary/unreadable"
+        print("  <color=#55FFFF>" + label + "</color>  " + LOG_PATH + "  <color=#FFAA00>(can't read it - " + reason + "; needs root to read)</color>")
+    else
         before = lf.get_content
         if before == null then before = ""
-    end if
-    nLines = 0
-    if before != "" then nLines = before.split(char(10)).len
-    print("  <color=#55FFFF>" + label + "</color>  " + LOG_PATH + "  (" + nLines + " line(s))")
-    if before != "" then
-        shown = before
-        if shown.len > 1000 then shown = shown[:1000] + " ...[truncated]"
-        print(shown)
-    else
-        print("    (empty or unreadable)")
+        nLines = 0
+        if before != "" then nLines = before.split(char(10)).len
+        print("  <color=#55FFFF>" + label + "</color>  " + LOG_PATH + "  (" + nLines + " line(s))")
+        if before == "" then
+            print("    <color=#55FF55>(log is empty - nothing logged here)</color>")
+        else
+            shown = before
+            if shown.len > 1000 then shown = shown[:1000] + " ...[truncated]"
+            print(shown)
+        end if
     end if
     // Empty it (overwrite - more reliable than delete; protected files refuse delete).
     if not lf.has_permission("w") then
