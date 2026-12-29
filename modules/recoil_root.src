@@ -1,0 +1,257 @@
+
+// ---------- privilege escalation (root) ------------------------------
+// Hex's proven route to root (redit0/hex-tool): from a SHELL on the target,
+// open an SSH session to the target's OWN local IP as root using the password
+// we recovered from /etc/passwd -> a root shell. Requirements: a shell on the
+// victim (a bounce often returns only a bare computer, which has no
+// connect_service), root's password (creds cracks it and the route DB stores
+// it), and SSH (port 22) reachable on the victim. This command is a deliberate
+// probe: it reports exactly which step works so we learn what the game allows.
+
+// Try every vuln across every entry lib for a SHELL on the victim (needed to
+// call connect_service). Returns a shell or null.
+getVictimShell = function(pubIp, localIp)
+    router = get_router(pubIp)
+    if router == null then return null
+    cands = []
+    ports = used_ports(router)
+    if ports != null and typeof(ports) == "list" then
+        for p in ports
+            if p.is_closed then continue
+            cands.push(port_number(p))
+        end for
+    end if
+    libs = []
+    s0 = metax.net_use(pubIp, 0)
+    if s0 != null and s0.dump_lib != null then libs.push(s0.dump_lib)
+    for num in cands
+        s = metax.net_use(pubIp, num)
+        if s != null and s.dump_lib != null then libs.push(s.dump_lib)
+    end for
+    globals.overflowBudget = OVERFLOW_BUDGET   // same stability cap as creds
+    t = newTally("direct")
+    for mlib in libs
+        t.libs = t.libs + 1
+        for pr in scanPairs(mlib)
+            t.found = t.found + 1
+            if globals.overflowBudget <= 0 then
+                t.skipBudget = t.skipBudget + 1
+                continue
+            end if
+            if globals.firedNums.hasIndex(pr.zone) then
+                t.skipFired = t.skipFired + 1
+                continue
+            end if
+            res = fireVuln(mlib, pr, localIp, t)
+            if typeof(res) == "shell" then
+                hc = res.host_computer
+                if hc != null and (localIp == "" or hc.local_ip == localIp) then
+                    printTally(t)
+                    return res
+                end if
+            end if
+        end for
+    end for
+    printTally(t)
+    return null
+end function
+
+// Recover root's password for pub+local: prefer the saved route, else read
+// /etc/passwd now. Returns "" if we can't.
+rootPasswordFor = function(pubIp, localIp)
+    for r in loadRoutes()
+        if r.pub == pubIp and r.local == localIp then
+            for c in r.logins
+                if c.user == "root" and c.pass != "" then return c.pass
+            end for
+        end if
+    end for
+    if crypto == null then return ""
+    acc = getAccess(pubIp, localIp)
+    if acc.ok == 0 then return ""
+    if not acc.readable then return ""
+    pf = accFile(acc, "/etc/passwd")
+    if pf == null then return ""
+    content = pf.get_content
+    if content == null or typeof(content) != "string" then return ""
+    for e in parsePasswd(content)
+        if e.user == "root" then
+            pw = crypto.decipher(e.hash)
+            if typeof(pw) == "string" and pw != "" then return pw
+        end if
+    end for
+    return ""
+end function
+
+doRoot = function(pubIp, localIp)
+    tgt = localIp
+    if tgt == "" then tgt = pubIp
+    print("<color=#55FFFF>ReCoil root @ " + tgt + "</color>  (escalate via root's own SSH)")
+    // 1) root's password
+    rootPass = rootPasswordFor(pubIp, localIp)
+    if rootPass == "" then
+        print("  <color=#FF5555>No root password yet - run 'creds " + pubIp + " " + localIp + "' first (needs a passwd-readable login).</color>")
+        return
+    end if
+    print("  <color=#55FF55>have root's password.</color>")
+    // 2) a shell on the victim to connect FROM
+    print("  getting a shell on " + tgt + " to connect from ...")
+    vsh = getVictimShell(pubIp, localIp)
+    if vsh == null then
+        print("  <color=#FFAA00>Couldn't get a SHELL on the victim - every vuln here returned a computer, not a shell.</color>")
+        print("  <color=#888888>connect_service is a shell method, so root-via-SSH needs one. This is the key in-game unknown; noted.</color>")
+        return
+    end if
+    print("  <color=#55FF55>got a shell.</color>")
+    // 3) open a root SSH session on the victim's own local IP
+    sshIp = localIp
+    if sshIp == "" then sshIp = vsh.host_computer.local_ip
+    print("  opening root SSH on " + sshIp + ":22 ...")
+    rootShell = vsh.connect_service(sshIp, 22, "root", rootPass, "ssh")
+    if rootShell == null then
+        print("  <color=#FFAA00>connect_service returned null - SSH (22) is probably closed on the victim.</color>")
+        return
+    end if
+    if typeof(rootShell) == "string" then
+        print("  <color=#FFAA00>connect_service: " + rootShell + "</color>")
+        return
+    end if
+    if typeof(rootShell) != "shell" then
+        print("  <color=#FFAA00>unexpected result (" + typeof(rootShell) + ") - not a shell.</color>")
+        return
+    end if
+    print("  <color=#55FF55>ROOT SHELL on " + sshIp + "!</color>")
+    globals.lastAccess = {"kind": "shell", "val": rootShell, "ip": sshIp}
+    globals.lastShell = rootShell
+    globals.lastShellIp = sshIp
+    // 4) prove it: clean the log as root
+    print("  cleaning the log as root ...")
+    state = cleanMachine(globals.lastAccess, sshIp)
+    upsertRoute(pubIp, sshIp, "root ssh", [], state, {"type": "creds"})
+end function
+
+// ---------- victim-side priv-esc (pivot) -----------------------------
+// When the only root we can land is on the FOOTHOLD (not the verified victim) -
+// the Clyps case: creds reaches 10.0.20.2 only as guest, but roots the foothold
+// 192.168.1.2. This pivots FROM the foothold root shell INTO the victim by
+// opening an SSH session on the victim's own IP, trying the foothold's root
+// password (root passwords are often reused across a LAN). Reuses the shell
+// creds already landed (NO re-bounce), and fires NO overflows for the pivot. On
+// success we're a VERIFIED root on the victim and can read its real /etc/passwd.
+doPivot = function(pubIp, localIp, wantUser)
+    if crypto == null then
+        print("<color=#FF5555>crypto.so not loaded - can't decipher.</color>")
+        return
+    end if
+    tgt = localIp
+    if tgt == "" then tgt = pubIp
+    print("<color=#55FFFF>ReCoil pivot @ " + tgt + "</color>  (root the victim from a foothold root shell)")
+    // 1) a root shell to pivot FROM - reuse the one creds already landed if we can.
+    footShell = null
+    if lastShell != null then
+        hc = lastShell.host_computer
+        if hc != null and canReadPasswd(hc) then
+            footShell = lastShell
+            print("  <color=#55FF55>reusing the root shell creds already holds (no re-bounce).</color>")
+        end if
+    end if
+    if footShell == null then
+        print("  no held root shell - landing one (bounded) ...")
+        acc = getAccess(pubIp, localIp)
+        if acc.ok == 1 and acc.readable and acc.kind == "shell" then
+            footShell = acc.val
+        else if acc.ok == 1 and acc.readable and acc.kind == "computer" then
+            print("  <color=#FFAA00>the readable access is a computer, not a shell - connect_service needs a shell, so this route can't run.</color>")
+            return
+        end if
+    end if
+    if footShell == null then
+        print("  <color=#FF5555>No root shell to pivot from. Run 'creds " + pubIp + " " + localIp + "' first.</color>")
+        return
+    end if
+    // 2) recover the root password of the machine that shell is on (to try reuse).
+    fhc = footShell.host_computer
+    footIp = "?"
+    if fhc != null then footIp = fhc.local_ip
+    footPass = ""
+    pf = null
+    if fhc != null then pf = fhc.File("/etc/passwd")
+    if pf != null and not pf.is_binary and pf.has_permission("r") == 1 then
+        for e in parsePasswd(pf.get_content)
+            if e.user == "root" then
+                pw = crypto.decipher(e.hash)
+                if typeof(pw) == "string" and pw != "" then footPass = pw
+            end if
+        end for
+    end if
+    if footPass == "" then
+        print("  <color=#FFAA00>couldn't recover the foothold's root password, so can't try reuse.</color>")
+        return
+    end if
+    print("  <color=#55FF55>foothold root shell on " + footIp + ", have its root password.</color>")
+    // 3) open a root SSH session ON THE VICTIM using the same password (reuse).
+    print("  trying root@" + localIp + ":22 with the foothold's root password (password reuse) ...")
+    vs = footShell.connect_service(localIp, 22, "root", footPass, "ssh")
+    if vs == null then
+        print("  <color=#FFAA00>connect_service returned null - SSH(22) is closed on the victim, or the foothold can't route to it.</color>")
+        print("  <color=#888888>Next option is the full metaxploit jump (run metaxploit from inside the LAN) - the next build.</color>")
+        return
+    end if
+    if typeof(vs) == "string" then
+        print("  <color=#FFAA00>connect_service: " + vs + "</color>")
+        print("  <color=#888888>(most likely the victim's root password isn't the foothold's - no reuse. The metaxploit jump is next.)</color>")
+        return
+    end if
+    if typeof(vs) != "shell" then
+        print("  <color=#FFAA00>unexpected result: " + typeof(vs) + "</color>")
+        return
+    end if
+    // 4) verify we're actually ON the victim, then read its real users.
+    vhc = vs.host_computer
+    realIp = "?"
+    if vhc != null then realIp = vhc.local_ip
+    if realIp != localIp then
+        print("  <color=#FFAA00>opened a shell but it reports local_ip '" + realIp + "', not " + localIp + " - not the victim.</color>")
+        return
+    end if
+    print("  <color=#55FF55>ROOT SHELL on the victim " + localIp + " - VERIFIED!</color>")
+    globals.lastShell = vs
+    globals.lastShellIp = localIp
+    globals.lastAccess = {"kind": "shell", "val": vs, "ip": localIp}
+    vpf = vhc.File("/etc/passwd")
+    if vpf == null or vpf.is_binary or vpf.has_permission("r") != 1 then
+        print("  <color=#FFAA00>on the victim as root but couldn't read /etc/passwd.</color>")
+        return
+    end if
+    entries = parsePasswd(vpf.get_content)
+    creds = []
+    for e in entries
+        pw = crypto.decipher(e.hash)
+        if pw == null or typeof(pw) != "string" then pw = ""
+        creds.push({"user": e.user, "pass": pw})
+        tag = ""
+        if wantUser != "" and e.user == wantUser then tag = "   <- mission user"
+        m = pw
+        if m == "" then m = "<not deciphered>"
+        print("  " + pad(e.user, 16) + " " + m + tag)
+    end for
+    reply = ""
+    if wantUser != "" then
+        for c in creds
+            if c.user == wantUser and c.pass != "" then reply = c.user + " " + c.pass
+        end for
+        if reply == "" then
+            print("  <color=#FF5555>'" + wantUser + "' still not found here, even as root.</color>")
+        else
+            print("  <color=#55FF55>Reply (mission names " + wantUser + ", VERIFIED on the victim): " + reply + "</color>")
+        end if
+    else
+        for c in creds
+            if reply == "" and c.pass != "" then reply = c.user + " " + c.pass
+        end for
+        if reply != "" then print("  <color=#55FF55>Reply (any-user mission, VERIFIED): " + reply + "</color>")
+    end if
+    upsertRoute(pubIp, localIp, "pivot root ssh", creds, "needs_clean", {"type": "creds", "wantUser": wantUser})
+    showCredsWindow(localIp, creds, reply, wantUser)
+    print("  <color=#55FF55>done - rooted the victim and read " + creds.len + " credential(s).</color>")
+end function

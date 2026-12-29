@@ -1,0 +1,217 @@
+encLogins = function(logins)
+    parts = []
+    for c in logins
+        parts.push(c.user + " " + c.pass)
+    end for
+    return parts.join(",")
+end function
+
+decLogins = function(s)
+    out = []
+    if s == "" then return out
+    for seg in s.split(",")
+        if seg == "" then continue
+        sp = seg.indexOf(" ")
+        if sp == null then
+            out.push({"user": seg, "pass": ""})
+        else
+            out.push({"user": seg[:sp], "pass": seg[sp + 1:]})
+        end if
+    end for
+    return out
+end function
+
+blankRoute = function(pub, local)
+    return {"pub": pub, "local": local, "via": "", "logins": [], "logState": "unknown", "type": "creds", "mailId": "", "client": "", "wantUser": "", "answered": "0"}
+end function
+
+loadRoutes = function()
+    out = []
+    f = comp.File(ROUTES_PATH)
+    if f == null then return out
+    if f.is_binary then return out
+    content = f.get_content
+    if content == null or typeof(content) != "string" then return out
+    for line in content.split(char(10))
+        if line == "" then continue
+        col = line.split(char(9))
+        while col.len < 10
+            col.push("")
+        end while
+        r = {"pub": col[0], "local": col[1], "via": col[2], "logins": decLogins(col[3]), "logState": col[4], "type": col[5], "mailId": col[6], "client": col[7], "wantUser": col[8], "answered": col[9]}
+        if r.logState == "" then r.logState = "unknown"
+        if r.type == "" then r.type = "creds"
+        out.push(r)
+    end for
+    return out
+end function
+
+saveRoutes = function(routes)
+    lines = []
+    for r in routes
+        row = [r.pub, r.local, r.via, encLogins(r.logins), r.logState, r.type, r.mailId, r.client, r.wantUser, r.answered]
+        lines.push(row.join(char(9)))
+    end for
+    body = lines.join(char(10))
+    f = comp.File(ROUTES_PATH)
+    if f == null then
+        slash = ROUTES_PATH.lastIndexOf("/")
+        folder = ROUTES_PATH[:slash]
+        if folder == "" then folder = "/"
+        fname = ROUTES_PATH[slash + 1:]
+        comp.touch(folder, fname)
+        f = comp.File(ROUTES_PATH)
+    end if
+    if f == null then return "couldn't create " + ROUTES_PATH
+    res = f.set_content(body)
+    if typeof(res) == "string" and res.len > 0 then return res
+    return ""
+end function
+
+// Create or update the route for pub+local. Only overwrites a field when the
+// caller passes a real value, so a later 'clean' doesn't wipe creds' logins.
+upsertRoute = function(pub, local, via, logins, logState, extra)
+    routes = loadRoutes()
+    found = null
+    for r in routes
+        if r.pub == pub and r.local == local then
+            found = r
+            break
+        end if
+    end for
+    isNew = false
+    if found == null then
+        found = blankRoute(pub, local)
+        routes.push(found)
+        isNew = true
+    end if
+    if via != "" then found.via = via
+    if logins != null and logins.len > 0 then found.logins = logins
+    if logState != "" then found.logState = logState
+    if extra != null then
+        if extra.hasIndex("type") and extra.type != "" then found.type = extra.type
+        if extra.hasIndex("mailId") and extra.mailId != "" then found.mailId = extra.mailId
+        if extra.hasIndex("client") and extra.client != "" then found.client = extra.client
+        if extra.hasIndex("wantUser") and extra.wantUser != "" then found.wantUser = extra.wantUser
+        if extra.hasIndex("answered") then found.answered = extra.answered
+    end if
+    err = saveRoutes(routes)
+    if err != "" then
+        print("  <color=#FFAA00>(couldn't save route: " + err + ")</color>")
+    else
+        verb = "updated"
+        if isNew then verb = "saved"
+        print("  <color=#888888>route " + verb + ": " + pub + " -> " + local + " [" + found.logState + "]</color>")
+    end if
+    return err
+end function
+
+// Update the log state of the saved route(s) for a victim IP (used by a no-arg
+// clean that only knows the victim, not the public IP).
+updateRouteLog = function(local, state)
+    if state == "" then return
+    routes = loadRoutes()
+    hit = false
+    for r in routes
+        if r.local == local then
+            r.logState = state
+            hit = true
+        end if
+    end for
+    if not hit then return
+    saveRoutes(routes)
+    print("  <color=#888888>route log state -> " + state + "</color>")
+end function
+
+// Parse a "#2" or "2" token into a 1-based route number, or 0 if not an index.
+asRouteIndex = function(t)
+    s = t
+    if s.len > 0 and s[0] == "#" then s = s[1:]
+    if s == "" then return 0
+    for ch in s
+        if ch < "0" or ch > "9" then return 0
+    end for
+    return s.to_int
+end function
+
+routeByIndex = function(n)
+    routes = loadRoutes()
+    if n < 1 or n > routes.len then return null
+    return routes[n - 1]
+end function
+
+routeReply = function(r)
+    for c in r.logins
+        if r.wantUser != "" then
+            if c.user == r.wantUser and c.pass != "" then return c.user + " " + c.pass
+        else if c.pass != "" then
+            return c.user + " " + c.pass
+        end if
+    end for
+    return ""
+end function
+
+showRoutesWindow = function(routes)
+    win = create_window("ReCoil - saved routes", 520, 420)
+    if win == null then return
+    col = win.add_column("cR")
+    col.add_label("rHdr", "Saved routes (" + routes.len + ") - vault: " + ROUTES_PATH)
+    i = 0
+    for r in routes
+        head = "#" + (i + 1) + "  " + r.pub + " -> " + r.local + "   [" + r.logState + "]"
+        if r.wantUser != "" then head = head + "  user:" + r.wantUser
+        col.add_label("rh" + i, head)
+        rep = routeReply(r)
+        if rep != "" then
+            col.add_input("ri" + i, rep, 0)
+        else if r.logins.len == 0 then
+            col.add_label("rn" + i, "   (no logins cracked - needs root/priv-esc)")
+        else
+            col.add_label("rn" + i, "   (no usable login)")
+        end if
+        i = i + 1
+        if i >= 20 then break
+    end for
+    btn = col.add_button("rClose", "Close")
+    print("  <color=#888888>(close this window to carry on)</color>")
+    win.show
+    while true
+        ev = win.wait_event
+        if ev == null then continue
+        if ev.type == "close" then return
+        if ev.type == "click" and ev.id == "rClose" then
+            win.close
+            return
+        end if
+    end while
+end function
+
+doRoutes = function(sub, arg2)
+    routes = loadRoutes()
+    if sub == "clear" then
+        if arg2 == "yes" or arg2 == "confirm" then
+            saveRoutes([])
+            print("<color=#FFAA00>Cleared all saved routes.</color>")
+        else
+            print("<color=#FF5555>'routes clear' empties ALL " + routes.len + " saved route(s)</color> - that list is how you find machines with logs still to clean.")
+            print("  <color=#FFAA00>Re-run 'routes clear yes' to confirm.</color>")
+        end if
+        return
+    end if
+    if routes.len == 0 then
+        print("<color=#FFAA00>No saved routes yet. creds and clean save them automatically.</color>")
+        print("  (seed by hand with: creds <pubIp> <localIp> [user])")
+        return
+    end if
+    print("<color=#55FFFF>Saved routes (" + routes.len + "):</color>")
+    print("  " + pad("#", 4) + pad("public", 17) + pad("victim", 17) + pad("via", 25) + pad("log", 13) + "reply")
+    i = 1
+    for r in routes
+        rep = routeReply(r)
+        if rep == "" then rep = "-"
+        print("  " + pad("" + i, 4) + pad(r.pub, 17) + pad(r.local, 17) + pad(r.via, 25) + pad(r.logState, 13) + rep)
+        i = i + 1
+    end for
+    print("  <color=#888888>recall by number: 'clean #N' re-enters that route, 'creds #N' re-runs it. 'routes clear' empties the list.</color>")
+    showRoutesWindow(routes)
+end function

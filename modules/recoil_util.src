@@ -1,0 +1,21 @@
+
+// ---------- small helpers --------------------------------------------
+pad = function(s, n)
+    s = "" + s
+    while s.len < n
+        s = s + " "
+    end while
+    return s
+end function
+
+isErr = function(v)
+    // treat a returned string from an action API as an error/message
+    return typeof(v) == "string"
+end function
+
+// first token of a "service version" string, and the rest
+splitFirst = function(s)
+    sp = s.indexOf(" ")
+    if sp == null then return [s, ""]
+    return [s[:sp], s[sp + 1:]]
+end function

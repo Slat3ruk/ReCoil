@@ -1,0 +1,367 @@
+
+// True if comp can READ /etc/passwd - what creds actually needs (different
+// vulns grant different users; only some can read it).
+canReadPasswd = function(comp)
+    if comp == null then return false
+    f = comp.File("/etc/passwd")
+    if f == null then return false
+    if f.is_binary then return false
+    if f.has_permission("r") != 1 then return false
+    return true
+end function
+
+resultComputer = function(res, rt)
+    if rt == "computer" then return res
+    if rt == "shell" then return res.host_computer
+    return null
+end function
+
+// Some overflow vulns return a FILE/FOLDER object instead of a computer/shell
+// ("Privileges obtained from user: root" = a privileged file handle). A file
+// handle is a full filesystem handle: climb to root via .parent, then descend
+// the path. Lets us read /etc/passwd and wipe /var/system.log with that handle's
+// rights (often root) - no shell or SSH needed. (Hex's resolveFile, confirmed.)
+// DEFENSIVE: a file result we can't walk (e.g. a guest handle whose folder
+// listing isn't a clean pair of lists) must NEVER crash the run - every access
+// is guarded and anything unexpected returns null (= "not usable"), so the
+// caller just moves on to the next vuln.
+fileResolve = function(fileHandle, path)
+    if fileHandle == null then return null
+    if not (fileHandle isa map) then return null
+    if not fileHandle.hasIndex("path") then return null
+    root = fileHandle
+    guard = 0
+    while root.path != "/"
+        if not root.hasIndex("parent") then return null
+        root = root.parent
+        if root == null then return null
+        if not (root isa map) then return null
+        if not root.hasIndex("path") then return null
+        guard = guard + 1
+        if guard > 64 then return null
+    end while
+    current = root
+    for segment in path.split("/")
+        if segment == "" or segment == "." then continue
+        if not current.hasIndex("is_folder") then return null
+        if not current.is_folder then return null
+        kids = []
+        if current.hasIndex("get_folders") then
+            gf = current.get_folders
+            if gf isa list then kids = kids + gf
+        end if
+        if current.hasIndex("get_files") then
+            gfi = current.get_files
+            if gfi isa list then kids = kids + gfi
+        end if
+        found = null
+        for f in kids
+            if f == null then continue
+            if not (f isa map) then continue
+            if not f.hasIndex("name") then continue
+            if f.name == segment then
+                found = f
+                break
+            end if
+        end for
+        if found == null then return null
+        current = found
+    end for
+    return current
+end function
+
+// Can we read /etc/passwd through a file handle?
+canReadPasswdFile = function(fileHandle)
+    pf = fileResolve(fileHandle, "/etc/passwd")
+    if pf == null then return false
+    if not (pf isa map) then return false
+    if pf.hasIndex("is_binary") and pf.is_binary then return false
+    if not pf.hasIndex("has_permission") then return false
+    if pf.has_permission("r") != 1 then return false
+    return true
+end function
+
+// Diagnostic: when 'diag' is on, print exactly what one exploit handed back -
+// its type, and (for a computer/shell) its local_ip + whether it reads passwd,
+// or (for a file handle) whether the walk to /etc/passwd works. One creds run
+// then shows precisely what each vuln (e.g. the port-3306 root result) returns,
+// so we can see why a root result is or isn't usable. Fires no extra exploit -
+// it only inspects the result already in hand.
+diagResult = function(mode, zone, res, rt, localIp)
+    if not globals.DIAG then return
+    info = ""
+    if rt == "computer" or rt == "shell" then
+        dc = resultComputer(res, rt)
+        if dc == null then
+            info = "(no computer object)"
+        else
+            // local_ip is an intrinsic method, not a map key, so read it DIRECTLY
+            // (hasIndex is false for intrinsics - that's why it showed '?' before).
+            lip = dc.local_ip
+            shown = lip
+            if lip == null then shown = "(null)"
+            if lip == "" then shown = "(empty)"
+            nm = dc.get_name
+            if nm == null then nm = "?"
+            rd = "no"
+            if canReadPasswd(dc) then rd = "YES"
+            match = "mismatch"
+            if localIp == "" or lip == localIp then match = "match"
+            info = "local_ip=" + shown + " (" + match + ") host=" + nm + " reads_passwd=" + rd
+        end if
+    else if rt == "file" then
+        pf = fileResolve(res, "/etc/passwd")
+        if pf == null then
+            info = "passwd walk FAILED (can't resolve /etc/passwd from this handle)"
+        else
+            rb = "?"
+            if pf isa map and pf.hasIndex("is_binary") then rb = "" + pf.is_binary
+            rp = "?"
+            if pf isa map and pf.hasIndex("has_permission") then rp = "" + pf.has_permission("r")
+            info = "passwd walk OK, is_binary=" + rb + " read_perm=" + rp
+        end if
+    else
+        info = "" + res
+    end if
+    print("  <color=#8899FF>[diag] " + mode + " vuln '" + zone + "' -> type=" + rt + "  " + info + "</color>")
+end function
+
+// Open a file at any path using whatever access we hold (computer/shell File,
+// or navigation from a file handle).
+accFile = function(acc, path)
+    if acc == null then return null
+    if acc.kind == "file" then return fileResolve(acc.val, path)
+    c = accessComputer(acc)
+    if c == null then return null
+    return c.File(path)
+end function
+
+// Hex Exploit.GetUser (classes/exploit.src:79): classify what we ACTUALLY hold by
+// a permission-CLIMB - independent of local_ip or scraped game prints. Returns
+// "root" / "<username>" / "guest" / "unknown". root = writable "/"; else a
+// writable non-guest home = that user; else a writable guest home = "guest". Works
+// off any handle (computer/shell/file) via accFile. All reads hasIndex-guarded.
+resolvePriv = function(acc)
+    rootf = accFile(acc, "/")
+    if rootf == null or not (rootf isa map) then return "unknown"
+    if rootf.hasIndex("has_permission") and rootf.has_permission("w") == 1 then return "root"
+    homef = accFile(acc, "/home")
+    guestWritable = false
+    if homef != null and homef isa map and homef.hasIndex("get_folders") then
+        gf = homef.get_folders
+        if gf isa list then
+            for d in gf
+                if d == null or not (d isa map) then continue
+                if not d.hasIndex("name") then continue
+                if not d.hasIndex("has_permission") then continue
+                w = (d.has_permission("w") == 1)
+                if d.name == "guest" then
+                    if w then guestWritable = true
+                else if w then
+                    return d.name
+                end if
+            end for
+        end if
+    end if
+    if guestWritable then return "guest"
+    return "unknown"
+end function
+
+// Try EVERY vuln in one metaLib and keep the BEST access. mode "direct" =
+// overflow(addr,zone) (the machine itself); mode "bounce" = overflow(addr,zone,
+// localIp) (a device behind it). Returns the first access that can READ
+// /etc/passwd; else the best shell/computer found (readable=false); else null.
+tryLibForVictim = function(mlib, localIp, mode)
+    fallback = null
+    fileAcc = null
+    unver = null       // reads passwd but local_ip didn't match (root on an unverified box)
+    for pr in scanPairs(mlib)
+        // STABILITY: firing too many overflows on one machine makes the game kill
+        // the process ("Unstable system"). Stop once the shared budget runs out.
+        if globals.overflowBudget <= 0 then break
+        globals.overflowBudget = globals.overflowBudget - 1
+        if mode == "bounce" then
+            res = mlib.overflow(pr.addr, pr.zone, localIp)
+        else
+            res = mlib.overflow(pr.addr, pr.zone)
+        end if
+        rt = typeof(res)
+        diagResult(mode, pr.zone, res, rt, localIp)
+        if rt == "file" then
+            // A file/folder handle - can't check local_ip (a file has none), so
+            // it's preferred only below a verified computer/shell. If it can read
+            // /etc/passwd it's a passwd-reading access in its own right.
+            if fileAcc == null and canReadPasswdFile(res) then
+                // a file handle has no local_ip, so it can't be machine-verified
+                fileAcc = {"kind": "file", "val": res, "readable": true, "verified": false, "realIp": ""}
+                break   // got a passwd-reading handle - stop firing (don't overload)
+            end if
+            continue
+        end if
+        if rt != "shell" and rt != "computer" then continue
+        comp = resultComputer(res, rt)
+        if comp == null then continue
+        verified = (localIp == "" or comp.local_ip == localIp)
+        if canReadPasswd(comp) then
+            // A handle that can READ /etc/passwd is what creds needs. If it's the
+            // verified machine (local_ip == the target), take it outright - these
+            // are genuinely the victim's users. If it reads passwd but reports a
+            // DIFFERENT local_ip, don't throw it away, but keep it as UNVERIFIED:
+            // a bounced priv-esc can land root on the foothold, not the victim, so
+            // its users may be the wrong machine's. Record the real IP it reports.
+            if verified then return {"kind": rt, "val": res, "readable": true, "verified": true, "realIp": comp.local_ip}
+            if unver == null then unver = {"kind": rt, "val": res, "readable": true, "verified": false, "realIp": comp.local_ip}
+            break   // got a passwd-reading handle - stop firing more overflows here
+        else
+            // a limited (non-reading) handle - only trust it as a fallback when
+            // it's the verified machine (an unverified one may be the router).
+            if verified then
+                if fallback == null then
+                    fallback = {"kind": rt, "val": res, "readable": false}
+                else if rt == "shell" and fallback.kind != "shell" then
+                    fallback = {"kind": rt, "val": res, "readable": false}
+                end if
+            end if
+        end if
+    end for
+    // Order: a readable file handle (an actual "Privileges" result) first, then a
+    // passwd-reading but unverified computer/shell, then a limited handle.
+    if fileAcc != null then return fileAcc
+    if unver != null then return unver
+    return fallback
+end function
+
+// Land access behind pubIp on the machine whose local IP == localIp, keeping the
+// BEST access (one that can read /etc/passwd if any exists - it keeps going
+// through every vuln and every entry service). Returns {ok, kind, val, readable}
+// or {ok:0, msg}.
+getAccess = function(pubIp, localIp)
+    globals.skippedVulns = 0
+    globals.skippedDetail = []
+    globals.overflowBudget = OVERFLOW_BUDGET   // cap total overflows per run (stability)
+    router = get_router(pubIp)
+    if router == null then return {"ok": 0, "msg": "No route to " + pubIp + "."}
+    ports = used_ports(router)
+    cands = []        // {num, lanip}
+    if ports != null and typeof(ports) == "list" then
+        for p in ports
+            if p.is_closed then continue
+            cands.push({"num": port_number(p), "lanip": p.get_lan_ip})
+        end for
+    end if
+
+    best = null
+
+    directPorts = []
+    if localIp != "" then
+        print("  forwarded ports on " + pubIp + ":")
+        for c in cands
+            dst = c.lanip
+            if dst == null then dst = "?"
+            mark = ""
+            if c.lanip == localIp then mark = "   <- target"
+            print("    " + pad(c.num, 7) + " -> " + dst + mark)
+        end for
+        for c in cands
+            if c.lanip == localIp then directPorts.push(c)
+        end for
+        for c in cands
+            if c.lanip == null then directPorts.push(c)
+        end for
+    else
+        directPorts = cands
+        directPorts.push({"num": 0, "lanip": null})
+    end if
+
+    // Stage 1: direct exploit on a forwarded port (or any port when no localIp).
+    for c in directPorts
+        num = c.num
+        label = "port " + num
+        if num == 0 then label = "kernel router"
+        print("  trying " + label + " ...")
+        sess = metax.net_use(pubIp, num)
+        if sess == null then continue
+        mlib = sess.dump_lib
+        if mlib == null then continue
+        r = tryLibForVictim(mlib, localIp, "direct")
+        if r == null then continue
+        if r.readable then
+            print("  <color=#55FF55>" + label + " gave full read access (" + r.kind + ")</color>")
+            r.ok = 1
+            r.via = label
+            return r
+        end if
+        if best == null then
+            r.via = label
+            best = r
+        end if
+        print("  <color=#FFAA00>" + label + " gave limited access - trying for better ...</color>")
+    end for
+
+    if localIp == "" then
+        if best != null then return {"ok": 1, "kind": best.kind, "val": best.val, "readable": best.readable, "via": best.via}
+        return {"ok": 0, "msg": "No working exploit found on " + pubIp + "."}
+    end if
+
+    // Stage 2: BOUNCE through the public router's lib and each service lib - try
+    // them all, keeping the best (a readable access ends the search early).
+    print("  no direct forward to " + localIp + " - bouncing through the foothold...")
+    bLibs = []
+    s0 = metax.net_use(pubIp, 0)
+    if s0 != null then
+        m0 = s0.dump_lib
+        if m0 != null then bLibs.push({"lib": m0, "via": "kernel router"})
+    end if
+    for c in cands
+        s = metax.net_use(pubIp, c.num)
+        if s == null then continue
+        m = s.dump_lib
+        if m != null then bLibs.push({"lib": m, "via": "port " + c.num})
+    end for
+    for bl in bLibs
+        print("  bouncing via " + bl.via + " -> " + localIp + " ...")
+        r = tryLibForVictim(bl.lib, localIp, "bounce")
+        if r == null then continue
+        if r.readable then
+            print("  <color=#55FF55>bounce via " + bl.via + " reached " + localIp + " with read access (" + r.kind + ")</color>")
+            r.ok = 1
+            r.via = bl.via + " (bounce)"
+            return r
+        end if
+        if best == null then
+            r.via = bl.via + " (bounce)"
+            best = r
+        end if
+        print("  <color=#FFAA00>" + bl.via + " reached " + localIp + " but only limited access - trying more ...</color>")
+    end for
+
+    if best != null then
+        return {"ok": 1, "kind": best.kind, "val": best.val, "readable": false, "via": best.via}
+    end if
+    return {"ok": 0, "msg": "Couldn't reach " + localIp + " by a single bounce - it's likely 2+ hops deep. Run 'map " + pubIp + "' to see the path; a multi-hop pivot is the next build."}
+end function
+
+// Resolve a landed result to a computer object, or null.
+accessComputer = function(acc)
+    if acc.kind == "computer" then return acc.val
+    if acc.kind == "shell" then return acc.val.host_computer
+    if acc.kind == "file" then return null
+    return null
+end function
+
+// ---------- credential module ----------------------------------------
+// Parse /etc/passwd content -> list of {user, hash}
+parsePasswd = function(content)
+    out = []
+    lines = content.split(char(10))
+    for line in lines
+        if line == "" then continue
+        f = line.split(":")
+        if f.len < 2 then continue
+        user = f[0]
+        hash = f[1]   // Grey Hack /etc/passwd line = user:encryptedPassword
+        if user == "" or hash == "" then continue
+        out.push({"user": user, "hash": hash})
+    end for
+    return out
+end function
