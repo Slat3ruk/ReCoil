@@ -1,0 +1,47 @@
+
+// ---------- interactive handoff (ACCESS only - NO payload) -----------
+// Once ReCoil holds a shell on a machine, hand the HUMAN the keyboard on it.
+// GreyScript gives us one clean primitive for this: shell.start_terminal,
+// which opens a live in-game terminal connected to that shell's machine (the
+// terminal recolours and shows the connected IP - the same "drop to shell"
+// 5hell and Hex offer). start_terminal STOPS this script by design, so the
+// terminal IS the handoff: ReCoil exits straight into it and Burt does
+// whatever he wants from there himself.
+//
+// This carries NO file-system or boot changes of its own - it only passes
+// control of a box ReCoil already got into. Needs a SHELL handle (the kind
+// jump/root/pivot/setpass leave); a bare computer/file handle can't open a
+// terminal, so we say so and point at the command that lands a shell.
+doHandoff = function()
+    acc = globals.lastAccess
+    if acc == null then
+        print("<color=#FF5555>no active session - land access first (creds / jump / root / setpass / pivot).</color>")
+        return false
+    end if
+    ip = "?"
+    if acc isa map and acc.hasIndex("ip") then ip = acc.ip
+    kind = "?"
+    if acc isa map and acc.hasIndex("kind") then kind = acc.kind
+    if kind != "shell" then
+        print("<color=#FFAA00>the handle on " + ip + " is a '" + kind + "' handle, not a shell.</color>")
+        print("  the game's terminal handoff (start_terminal) needs a shell object.")
+        print("  run  jump " + ip + "  (or root/pivot) to land a shell there, then  term  again.")
+        return false
+    end if
+    sh = acc.val
+    if sh == null then
+        print("<color=#FF5555>the shell handle on " + ip + " is empty - re-run jump/root to land it again.</color>")
+        return false
+    end if
+    priv = globals.routePriv
+    if priv == "" then priv = resolvePriv(acc)
+    print("")
+    print("<color=#55FFFF>=== handing you an interactive terminal on " + ip + " (" + priv + ") ===</color>")
+    print("<color=#888888>ReCoil stops here and drops you onto the victim. Type your own commands;</color>")
+    print("<color=#888888>close that terminal to come back. ReCoil placed no corruption code -</color>")
+    print("<color=#888888>it's just the keyboard on a box it already got into.</color>")
+    print("")
+    // start_terminal halts ReCoil and gives the player the live terminal.
+    sh.start_terminal
+    return true
+end function

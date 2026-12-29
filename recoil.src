@@ -58,7 +58,7 @@
 //  rights, no shell/SSH needed.
 // =====================================================================
 
-RECOIL_VERSION = "2.27"
+RECOIL_VERSION = "2.28"
 
 // ---------- command-line arguments (handled BEFORE loading libs) ----------
 arg0 = ""
@@ -79,8 +79,12 @@ if arg0 == "-h" or arg0 == "--help" or arg0 == "-help" or arg0 == "help" then
     print("  root <pubIp> <localIp>         Escalate to root via root's own SSH.")
     print("  jump <pubIp> <localIp> [user]  Escalate to root ON the victim (local libs).")
     print("  nuke <pubIp> <localIp>         Corrupt mission: /boot -> clean -> reboot.")
+    print("  term                           Hand yourself an interactive terminal on")
+    print("                                 the victim shell ReCoil holds (drops you in).")
     print("  routes [clear]                 List routes remembered across runs.")
     print("  ports   info   help   clear   exit")
+    print("")
+    print("A context line (route + access level) shows above every prompt.")
     print("")
     print("Needs metaxploit.so and crypto.so next to this script or in /lib")
     print("(install them with the hackshop tool).")
@@ -154,12 +158,14 @@ import_code("modules/recoil_root.src")
 import_code("modules/recoil_jump.src")
 import_code("modules/recoil_nuke.src")
 import_code("modules/recoil_setpass.src")
+import_code("modules/recoil_handoff.src")
 
 
 // ---------- command loop ---------------------------------------------
 print("<color=#55FFFF>ReCoil v" + RECOIL_VERSION + "</color> - integrated hack tool. Type 'help' for commands, 'exit' to quit.")
 
 while true
+    print(recoilHeader())
     line = user_input("ReCoil> ")
     if line == null then line = ""
     line = line.trim
@@ -195,6 +201,8 @@ while true
         print("  setpass <pub> <local> <user> <pw>  MANUAL: when you can READ the reset's")
         print("                                'user X' on screen, pass X - resets that user")
         print("                                and logs in (capture is unreliable this build)")
+        print("  term / terminal / shell      hand yourself an interactive terminal on")
+        print("                                the victim shell ReCoil holds (ReCoil exits into it)")
         print("  routes [clear]                list saved routes (remembered across")
         print("                                runs); 'routes clear yes' empties them")
         print("  creds #N / clean #N / root #N recall saved route N from 'routes'")
@@ -242,6 +250,7 @@ while true
                 else
                     print("<color=#888888>route #" + ridx + ": " + r.pub + " -> " + r.local + "</color>")
                     doCreds(r.pub, r.local, r.wantUser)
+                    refreshStatus(r.pub, r.local)
                 end if
             else
                 pub = tok[1]
@@ -257,6 +266,7 @@ while true
                 end if
                 if wu.lower == "diag" then wu = ""   // 'diag' is the debug flag, not a username
                 doCreds(pub, lip, wu)
+                refreshStatus(pub, lip)
             end if
         end if
     else if cmd == "exploit" then
@@ -266,6 +276,7 @@ while true
             lip = ""
             if tok.len >= 3 and is_valid_ip(tok[2]) == 1 then lip = tok[2]
             doExploit(tok[1], lip)
+            refreshStatus(tok[1], lip)
         end if
     else if cmd == "clean" then
         if tok.len < 2 then
@@ -299,12 +310,14 @@ while true
                 else
                     print("<color=#888888>route #" + ridx + ": " + r.pub + " -> " + r.local + "</color>")
                     doRoot(r.pub, r.local)
+                    refreshStatus(r.pub, r.local)
                 end if
             else
                 rpub = tok[1]
                 rlip = ""
                 if tok.len >= 3 and is_valid_ip(tok[2]) == 1 then rlip = tok[2]
                 doRoot(rpub, rlip)
+                refreshStatus(rpub, rlip)
             end if
         end if
     else if cmd == "pivot" then
@@ -319,6 +332,7 @@ while true
                 else
                     print("<color=#888888>route #" + ridx + ": " + r.pub + " -> " + r.local + "</color>")
                     doPivot(r.pub, r.local, r.wantUser)
+                    refreshStatus(r.pub, r.local)
                 end if
             else
                 ppub = tok[1]
@@ -333,6 +347,7 @@ while true
                     end if
                 end if
                 doPivot(ppub, plip, pwu)
+                refreshStatus(ppub, plip)
             end if
         end if
     else if cmd == "jump" then
@@ -348,6 +363,7 @@ while true
                 else
                     print("<color=#888888>route #" + ridx + ": " + r.pub + " -> " + r.local + "</color>")
                     doJump(r.pub, r.local, r.wantUser)
+                    refreshStatus(r.pub, r.local)
                 end if
             else
                 jpub = tok[1]
@@ -363,6 +379,7 @@ while true
                 end if
                 if jwu.lower == "lines" or jwu.lower == "diag" then jwu = ""   // flags, not a username
                 doJump(jpub, jlip, jwu)
+                refreshStatus(jpub, jlip)
             end if
         end if
     else if cmd == "nuke" or cmd == "corrupt" then
@@ -377,12 +394,14 @@ while true
                 else
                     print("<color=#888888>route #" + ridx + ": " + r.pub + " -> " + r.local + "</color>")
                     doNuke(r.pub, r.local)
+                    refreshStatus(r.pub, r.local)
                 end if
             else
                 npub = tok[1]
                 nlip = ""
                 if tok.len >= 3 and is_valid_ip(tok[2]) == 1 then nlip = tok[2]
                 doNuke(npub, nlip)
+                refreshStatus(npub, nlip)
             end if
         end if
     else if cmd == "setpass" then
@@ -397,6 +416,7 @@ while true
                 else
                     print("<color=#888888>route #" + ridx + ": " + r.pub + " -> " + r.local + "</color>")
                     doSetpass(r.pub, r.local, "", "")
+                    refreshStatus(r.pub, r.local)
                 end if
             else
                 spub = tok[1]
@@ -413,8 +433,11 @@ while true
                     end if
                 end if
                 doSetpass(spub, slip, spw, suser)
+                refreshStatus(spub, slip)
             end if
         end if
+    else if cmd == "term" or cmd == "terminal" or cmd == "shell" or cmd == "handoff" then
+        doHandoff
     else if cmd == "routes" then
         sub = ""
         if tok.len >= 2 then sub = tok[1].lower
