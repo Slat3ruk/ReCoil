@@ -271,6 +271,12 @@ getAccess = function(pubIp, localIp)
         end for
     end if
 
+    // SWAP (exploit-DB): if we've cracked any of these forwarded service+versions
+    // before, go straight to that known lib+mode first - fall through to the full
+    // sweep only if it doesn't land. Cross-target speed-up (5hell database.csv style).
+    known = edbTryKnown(pubIp, localIp, cands)
+    if known != null then return known
+
     best = null
 
     directPorts = []
@@ -311,6 +317,10 @@ getAccess = function(pubIp, localIp)
             r.ok = 1
             r.via = label
             globals.winLever = {"mode": "direct", "port": num, "zone": globals.winZone, "arg": ""}
+            if num > 0 then
+                sv = edbPortSvc(num)
+                edbLearn(sv.service, sv.version, "", "direct", "none", "", r.kind)
+            end if
             return r
         end if
         if best == null then
@@ -351,6 +361,12 @@ getAccess = function(pubIp, localIp)
             bport = 0
             if bl.via != "kernel router" and bl.via.len > 5 then bport = bl.via[5:].to_int
             globals.winLever = {"mode": "bounce", "port": bport, "zone": globals.winZone, "arg": localIp}
+            if bport > 0 then
+                sv = edbPortSvc(bport)
+                edbLearn(sv.service, sv.version, "", "bounce", "lanip", "", r.kind)
+            else
+                edbLearn("kernel_router", "", "kernel_router.so", "bounce", "lanip", "", r.kind)
+            end if
             return r
         end if
         if best == null then
