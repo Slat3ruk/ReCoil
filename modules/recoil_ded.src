@@ -126,6 +126,131 @@ dedLandShell = function(pubIp, boxIp)
     return vsh
 end function
 
+// Read + decipher the logins from a readable handle on the box (root first).
+// Returns [{user, pass}] - the credentials to try for an ssh/ftp login.
+dedReadLogins = function(acc)
+    out = []
+    if crypto == null then return out
+    pf = accFile(acc, "/etc/passwd")
+    if pf == null then return out
+    content = pf.get_content
+    if content == null or typeof(content) != "string" then return out
+    roots = []
+    others = []
+    for e in parsePasswd(content)
+        pw = crypto.decipher(e.hash)
+        if typeof(pw) != "string" or pw == "" then continue
+        entry = {"user": e.user, "pass": pw}
+        if e.user == "root" then
+            roots.push(entry)
+        else
+            others.push(entry)
+        end if
+    end for
+    for r in roots
+        out.push(r)
+    end for
+    for o in others
+        out.push(o)
+    end for
+    return out
+end function
+
+// Fall back to logins saved on the route (root first).
+dedRouteLogins = function(pubIp, boxIp)
+    out = []
+    roots = []
+    others = []
+    for r in loadRoutes()
+        if r.pub == pubIp and r.local == boxIp then
+            for c in r.logins
+                if c.pass == "" then continue
+                if c.user == "root" then
+                    roots.push({"user": c.user, "pass": c.pass})
+                else
+                    others.push({"user": c.user, "pass": c.pass})
+                end if
+            end for
+        end if
+    end for
+    for r in roots
+        out.push(r)
+    end for
+    for o in others
+        out.push(o)
+    end for
+    return out
+end function
+
+// Get a SHELL on the box by LOGGING IN (not by an overflow): originate from
+// the player's own get_shell against the PUBLIC ip + the port that forwards to
+// this box, using a password we can read/decipher. No overflow, no foothold
+// shell needed - this is the lever that reaches a box whose services (ssh/ftp)
+// are forwarded even when no vuln returns a shell. Returns a shell verified on
+// boxIp (prefers ssh - an ftpShell can't launch a program), or null.
+dedLoginShell = function(pubIp, boxIp, acc)
+    router = get_router(pubIp)
+    if router == null then return null
+    // which forwarded ports reach THIS box, and their service?
+    svcs = []
+    ports = used_ports(router)
+    if ports != null and typeof(ports) == "list" then
+        for p in ports
+            if p.is_closed then continue
+            if p.get_lan_ip != boxIp then continue
+            num = port_number(p)
+            sname = ""
+            info = port_info(router, p)
+            if info != null and typeof(info) == "string" then
+                parts = splitFirst(info)
+                if parts[0] != "" then sname = parts[0].lower
+            end if
+            if sname == "" then
+                if num == 21 then
+                    sname = "ftp"
+                else
+                    sname = "ssh"
+                end if
+            end if
+            if sname != "ssh" and sname != "ftp" then continue   // only shell-capable services
+            svcs.push({"p": num, "s": sname})
+        end for
+    end if
+    if svcs.len == 0 then return null   // box not directly forwarded - can't log in from outside
+    // credentials to try: from the handle we hold, else the saved route
+    creds = dedReadLogins(acc)
+    if creds.len == 0 then creds = dedRouteLogins(pubIp, boxIp)
+    if creds.len == 0 then return null
+    // ssh first (gives a full shell that can launch), then ftp
+    for svc in svcs
+        if svc.s != "ssh" then continue
+        for cr in creds
+            sh = get_shell.connect_service(pubIp, svc.p, cr.user, cr.pass, "ssh")
+            if typeof(sh) == "shell" then
+                hc = sh.host_computer
+                if hc != null and hc.local_ip == boxIp then
+                    print("  <color=#55FF55>logged in as " + cr.user + " via ssh:" + svc.p + " - shell on " + boxIp + ".</color>")
+                    return sh
+                end if
+            end if
+        end for
+    end for
+    for svc in svcs
+        if svc.s != "ftp" then continue
+        for cr in creds
+            sh = get_shell.connect_service(pubIp, svc.p, cr.user, cr.pass, "ftp")
+            if typeof(sh) == "shell" then
+                hc = sh.host_computer
+                if hc != null and hc.local_ip == boxIp then
+                    print("  <color=#55FF55>logged in as " + cr.user + " via ftp:" + svc.p + " - shell on " + boxIp + ".</color>")
+                    return sh
+                end if
+            end if
+        end for
+    end for
+    return null
+end function
+
 // Best-effort log clean on a box we hold a handle on, using THAT box's own
 // handle (a root file handle can write /var even with no shell). Returns the
 // state string ('cleaned' / 'needs_clean' / ...).
@@ -231,9 +356,17 @@ doDed = function(pubIp, dbLocal)
         print("<color=#55FFFF>landing a shell on " + viewerBox + " to run the viewer ...</color>")
         sh = dedLandShell(pubIp, viewerBox)
     end if
+    // No shell-returning vuln? A legit SSH/FTP login with a password we can read
+    // ALSO returns a shell - originated from our own get_shell against the box's
+    // forwarded port. No overflow / foothold shell needed. This is the lever
+    // that cracks a box where we hold a readable (root) handle + ssh/ftp forward.
     if sh == null then
-        print("<color=#FFAA00>Found the viewer on " + viewerBox + ", but no lever here returns a SHELL to launch it.</color>")
-        print("  <color=#888888>You hold a " + viewerAcc.kind + " handle on " + viewerBox + " (priv " + resolvePriv(viewerAcc) + "). This network exposes no shell-returning vuln on the boxes I can reach, so the viewer can't be auto-run. If you later land a shell there (a new vuln or a foothold), run:  launch " + viewerPath + "</color>")
+        print("<color=#55FFFF>no shell-returning vuln - trying a credentialed ssh/ftp login with the password we can read ...</color>")
+        sh = dedLoginShell(pubIp, viewerBox, viewerAcc)
+    end if
+    if sh == null then
+        print("<color=#FFAA00>Found the viewer on " + viewerBox + ", but couldn't get a SHELL to launch it.</color>")
+        print("  <color=#888888>You hold a " + viewerAcc.kind + " handle on " + viewerBox + " (priv " + resolvePriv(viewerAcc) + "). No vuln returned a shell, and a credentialed login didn't land one (no readable password, or ssh/ftp isn't forwarded to this box). If you later get a shell there, run:  launch " + viewerPath + "</color>")
         dedCleanExit(reached, pubIp)
         return
     end if
