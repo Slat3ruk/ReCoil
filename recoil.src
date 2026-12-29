@@ -58,7 +58,7 @@
 //  rights, no shell/SSH needed.
 // =====================================================================
 
-RECOIL_VERSION = "2.13"
+RECOIL_VERSION = "2.14"
 
 // ---------- command-line arguments (handled BEFORE loading libs) ----------
 arg0 = ""
@@ -1468,6 +1468,131 @@ soName = function(f)
     return f.name
 end function
 
+// format a scp/build/launch return (null/number/string) for reporting
+jumpResStr = function(res)
+    if res == null then return "(null/failed)"
+    t = typeof(res)
+    if t == "number" then return "n=" + res
+    if t == "string" then
+        if res == "" then return "ok"
+        return res
+    end if
+    return t
+end function
+
+// best-effort removal of the files we planted on the victim
+tidyJump = function(vc, wdir)
+    names = ["rc_boot.src", "rc_boot", "metaxploit.so"]
+    for n in names
+        f = vc.File(wdir + "/" + n)
+        if f != null then f.delete
+    end for
+end function
+
+// 5hell 'fetch' mechanism: upload metaxploit.so to the victim, build+launch a
+// one-line bootstrap THERE so include_lib runs from the victim's vantage, and
+// hand the victim-anchored MetaxploitLib back via get_custom_object. Returns the
+// anchored metaxploit, or null (reporting which step failed).
+fetchVictimMeta = function(vsh, vc, wdir)
+    localComp = get_shell.host_computer
+    mxPath = "/lib/metaxploit.so"
+    mx = localComp.File(mxPath)
+    if mx == null then
+        mxPath = current_path + "/metaxploit.so"
+        mx = localComp.File(mxPath)
+    end if
+    if mx == null then
+        print("  <color=#FF5555>can't find our own metaxploit.so to upload (looked in /lib and next to recoil).</color>")
+        return null
+    end if
+    mx.chmod("o+rwx")   // make it world-readable so the victim's guest can include it
+    print("  <color=#888888>uploading metaxploit.so to " + wdir + " on the victim ...</color>")
+    sres = get_shell.scp(mxPath, wdir, vsh)
+    print("  scp metaxploit.so -> " + jumpResStr(sres))
+    // write the one-line bootstrap directly on the victim
+    boot = "get_custom_object.fetched = include_lib(" + char(34) + wdir + "/metaxploit.so" + char(34) + ")"
+    vc.touch(wdir, "rc_boot.src")
+    bf = vc.File(wdir + "/rc_boot.src")
+    if bf == null then
+        print("  <color=#FF5555>couldn't write the bootstrap on the victim (" + wdir + " not writable?).</color>")
+        return null
+    end if
+    bf.set_content(boot)
+    if get_custom_object.hasIndex("fetched") then get_custom_object.remove("fetched")
+    bres = vsh.build(wdir + "/rc_boot.src", wdir)
+    print("  build on victim -> " + jumpResStr(bres))
+    lres = vsh.launch(wdir + "/rc_boot")
+    print("  launch on victim -> " + jumpResStr(lres))
+    wait(1)
+    if not get_custom_object.hasIndex("fetched") then
+        print("  <color=#FFAA00>the victim-anchored metaxploit didn't come back - the build/launch line above shows where it stopped.</color>")
+        return null
+    end if
+    mx2 = get_custom_object.fetched
+    if typeof(mx2) != "MetaxploitLib" then
+        print("  <color=#FFAA00>fetched object is " + typeof(mx2) + ", not a MetaxploitLib - can't exploit.</color>")
+        return null
+    end if
+    print("  <color=#55FF55>metaxploit is now anchored on the victim.</color>")
+    return mx2
+end function
+
+// Using the victim-anchored metaxploit, sweep the victim's OWN local services
+// (from inside, past the firewall) for a root overflow that reads /etc/passwd.
+localRoot = function(mx2, localIp)
+    res = {}
+    res.passwd = ""
+    res.log = []
+    ports = [0, 22, 21, 23, 25, 80, 110, 143, 443, 1542, 3306, 8080, 8081, 1900]
+    budget = OVERFLOW_BUDGET
+    for p in ports
+        if res.passwd != "" then break
+        ns = mx2.net_use(localIp, p)
+        if ns == null then continue
+        mlib = ns.dump_lib
+        if mlib == null then continue
+        res.log.push("svc " + p + " -> " + mlib.lib_name)
+        addrs = mx2.scan(mlib)
+        if addrs == null then continue
+        for a in addrs
+            if res.passwd != "" then break
+            if budget <= 0 then break
+            sa = mx2.scan_address(mlib, a)
+            if sa == null then continue
+            for seg in sa.split("Unsafe check: ")
+                if res.passwd != "" then break
+                if budget <= 0 then break
+                if seg.indexOf("<b>") == null then continue
+                if seg.indexOf("</b>") == null then continue
+                z = seg[seg.indexOf("<b>") + 3 : seg.indexOf("</b>")]
+                if z == "" then continue
+                if seg.indexOf("*") != null then continue
+                low = seg.lower
+                if low.indexOf("firewall") != null then continue
+                if low.indexOf("password") != null then continue
+                r = mlib.overflow(a, z)
+                budget = budget - 1
+                t = typeof(r)
+                c2 = null
+                if t == "computer" then c2 = r
+                if t == "shell" then c2 = r.host_computer
+                if c2 != null then
+                    pf = c2.File("/etc/passwd")
+                    if pf != null then
+                        if not pf.is_binary then
+                            if pf.has_permission("r") == 1 then
+                                res.passwd = pf.get_content
+                                res.log.push("ROOT via port " + p + " zone " + z)
+                            end if
+                        end if
+                    end if
+                end if
+            end for
+        end for
+    end for
+    return res
+end function
+
 doJump = function(pubIp, localIp, wantUser)
     tgt = localIp
     if tgt == "" then tgt = pubIp
@@ -1543,8 +1668,65 @@ doJump = function(pubIp, localIp, wantUser)
     else
         print("  <color=#55FF55>writable folder on victim: " + wdir + "</color> (upload target for the exploit payload).")
     end if
-    // 5) summary - what the exploit step needs, now known from this run.
-    print("  <color=#888888>recon done. Next build runs the local exploit here: upload metaxploit + payload to that folder, build+launch it on the victim, overflow a /lib lib for root, read /etc/passwd, offer the reply. Send me this output.</color>")
+    // 5) EXPLOIT (5hell 'fetch'): anchor metaxploit on the victim, then exploit
+    //    its OWN local services from inside (past the firewall) for root.
+    if wdir == "" then
+        print("  <color=#FFAA00>no writable folder - can't upload metaxploit, so the jump can't run here.</color>")
+        return
+    end if
+    mx2 = fetchVictimMeta(vsh, vc, wdir)
+    if mx2 == null then
+        tidyJump(vc, wdir)
+        return
+    end if
+    print("  <color=#888888>scanning the victim's own local services for a root overflow ...</color>")
+    rr = localRoot(mx2, localIp)
+    print("  <color=#888888>--- local service scan ---</color>")
+    if rr.log.len == 0 then
+        print("  <color=#888888>(no local services responded)</color>")
+    else
+        for dl in rr.log
+            print("  <color=#888888>" + dl + "</color>")
+        end for
+    end if
+    if rr.passwd == "" then
+        print("  <color=#FFAA00>No local service gave a passwd-reading root overflow. The svc lines above are the victim's local attack surface - send them and we'll target them.</color>")
+        tidyJump(vc, wdir)
+        return
+    end if
+    // decipher + offer. VERIFIED by construction: we read the victim's OWN
+    // /etc/passwd from inside the victim (net_use against its own local_ip).
+    entries = parsePasswd(rr.passwd)
+    creds = []
+    reply = ""
+    for e in entries
+        pw = ""
+        if crypto != null then pw = crypto.decipher(e.hash)
+        if pw == null then pw = ""
+        creds.push({"user": e.user, "pass": pw})
+    end for
+    if wantUser != "" then
+        for c in creds
+            if c.user == wantUser and c.pass != "" then reply = c.user + " " + c.pass
+        end for
+    end if
+    if reply == "" and wantUser == "" then
+        for c in creds
+            if reply == "" and c.pass != "" then reply = c.user + " " + c.pass
+        end for
+    end if
+    print("  <color=#55FF55>ROOTED the victim locally - read " + creds.len + " credential(s) from its own /etc/passwd.</color>")
+    if reply != "" then
+        tag = "any-user mission"
+        if wantUser != "" then tag = "mission user '" + wantUser + "'"
+        print("  <color=#55FF55>reply (" + tag + ", VERIFIED on the victim): " + reply + "</color>")
+    else if wantUser != "" then
+        print("  <color=#FFAA00>mission user '" + wantUser + "' not found or not deciphered - check the window list.</color>")
+    end if
+    upsertRoute(pubIp, localIp, "jump local-root", creds, "needs_clean", {"type": "creds", "wantUser": wantUser})
+    tidyJump(vc, wdir)
+    showCredsWindow(localIp, creds, reply, wantUser)
+    print("  <color=#55FF55>done - local root via the jump; " + creds.len + " credential(s) recovered.</color>")
 end function
 
 // ---------- command loop ---------------------------------------------
@@ -1576,8 +1758,8 @@ while true
         print("                                (needs creds first; probe - reports each step)")
         print("  pivot <pubIp> <localIp> [user]  root the VICTIM from a foothold root")
         print("                                shell (when creds only got root on the foothold)")
-        print("  jump <pubIp> <localIp> [user]  escalate to root ON the victim via its")
-        print("                                own local libs (recon probe - no password needed)")
+        print("  jump <pubIp> <localIp> [user]  escalate to root ON the victim (upload")
+        print("                                metaxploit, exploit its local services - no password)")
         print("  routes [clear]                list saved routes (remembered across")
         print("                                runs); 'routes clear yes' empties them")
         print("  creds #N / clean #N / root #N recall saved route N from 'routes'")
