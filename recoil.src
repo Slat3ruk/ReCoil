@@ -26,6 +26,10 @@
 //    clean [pubIp] [localIp]   Show, then wipe, /var/system.log on the target
 //                              (overwrites it; needs write access = usually root).
 //                              No args = the last machine you accessed.
+//    routes [clear]            List routes ReCoil remembers between runs
+//                              (public IP, victim IP, way in, logins, log
+//                              state). creds/clean save them automatically so a
+//                              machine can be revisited and cleaned later.
 //    ports                     Reprint the last scan.
 //    info                      Show current target / last shell.
 //    help                      This list.   clear   exit
@@ -44,7 +48,7 @@
 //  manual is ground truth. scan/ports use already-proven APIs.
 // =====================================================================
 
-RECOIL_VERSION = "2.3"
+RECOIL_VERSION = "2.4"
 
 // ---------- command-line arguments (handled BEFORE loading libs) ----------
 arg0 = ""
@@ -62,6 +66,7 @@ if arg0 == "-h" or arg0 == "--help" or arg0 == "-help" or arg0 == "help" then
     print("                                 read /etc/passwd, decipher, show a window.")
     print("  exploit <ip> [localIp]         Land a shell and report what you got.")
     print("  clean [pubIp] [localIp]        Show + wipe /var/system.log on target.")
+    print("  routes [clear]                 List routes remembered across runs.")
     print("  ports   info   help   clear   exit")
     print("")
     print("Needs metaxploit.so and crypto.so next to this script or in /lib")
@@ -96,6 +101,213 @@ scanRows = []        // list of maps {num, service, version, closed}
 lastShell = null     // a shell object landed by exploit/creds
 lastShellIp = ""
 lastAccess = null    // {kind, val, ip} of the last machine we gained access to
+
+// ---------- route database (persisted on OUR machine) ----------------
+// Burt wants ReCoil to REMEMBER routes between runs so a machine can be
+// revisited and cleaned later (an in-memory target is lost when ReCoil exits).
+// One route per line in a vault file in home_dir, tab-delimited (tab/newline
+// have no regex meaning, so split() is safe). A route carries everything a
+// credential mission needs, PLUS mission-email fields so this same store
+// becomes the backbone for mission automation later (creds type only for now).
+ROUTES_PATH = home_dir + "/recoil_routes.txt"
+// fields, in file order (10): pub, local, via, loginsEnc, logState, type,
+//   mailId, client, wantUser, answered
+//   logState: needs_clean | cleaned | empty | unreadable | unknown
+//   loginsEnc: "user1 pass1,user2 pass2"   type: "creds" for now
+
+encLogins = function(logins)
+    parts = []
+    for c in logins
+        parts.push(c.user + " " + c.pass)
+    end for
+    return parts.join(",")
+end function
+
+decLogins = function(s)
+    out = []
+    if s == "" then return out
+    for seg in s.split(",")
+        if seg == "" then continue
+        sp = seg.indexOf(" ")
+        if sp == null then
+            out.push({"user": seg, "pass": ""})
+        else
+            out.push({"user": seg[:sp], "pass": seg[sp + 1:]})
+        end if
+    end for
+    return out
+end function
+
+blankRoute = function(pub, local)
+    return {"pub": pub, "local": local, "via": "", "logins": [], "logState": "unknown", "type": "creds", "mailId": "", "client": "", "wantUser": "", "answered": "0"}
+end function
+
+loadRoutes = function()
+    out = []
+    f = comp.File(ROUTES_PATH)
+    if f == null then return out
+    if f.is_binary then return out
+    content = f.get_content
+    if content == null or typeof(content) != "string" then return out
+    for line in content.split(char(10))
+        if line == "" then continue
+        col = line.split(char(9))
+        while col.len < 10
+            col.push("")
+        end while
+        r = {"pub": col[0], "local": col[1], "via": col[2], "logins": decLogins(col[3]), "logState": col[4], "type": col[5], "mailId": col[6], "client": col[7], "wantUser": col[8], "answered": col[9]}
+        if r.logState == "" then r.logState = "unknown"
+        if r.type == "" then r.type = "creds"
+        out.push(r)
+    end for
+    return out
+end function
+
+saveRoutes = function(routes)
+    lines = []
+    for r in routes
+        row = [r.pub, r.local, r.via, encLogins(r.logins), r.logState, r.type, r.mailId, r.client, r.wantUser, r.answered]
+        lines.push(row.join(char(9)))
+    end for
+    body = lines.join(char(10))
+    f = comp.File(ROUTES_PATH)
+    if f == null then
+        slash = ROUTES_PATH.lastIndexOf("/")
+        folder = ROUTES_PATH[:slash]
+        if folder == "" then folder = "/"
+        fname = ROUTES_PATH[slash + 1:]
+        comp.touch(folder, fname)
+        f = comp.File(ROUTES_PATH)
+    end if
+    if f == null then return "couldn't create " + ROUTES_PATH
+    res = f.set_content(body)
+    if typeof(res) == "string" and res.len > 0 then return res
+    return ""
+end function
+
+// Create or update the route for pub+local. Only overwrites a field when the
+// caller passes a real value, so a later 'clean' doesn't wipe creds' logins.
+upsertRoute = function(pub, local, via, logins, logState, extra)
+    routes = loadRoutes()
+    found = null
+    for r in routes
+        if r.pub == pub and r.local == local then
+            found = r
+            break
+        end if
+    end for
+    isNew = false
+    if found == null then
+        found = blankRoute(pub, local)
+        routes.push(found)
+        isNew = true
+    end if
+    if via != "" then found.via = via
+    if logins != null and logins.len > 0 then found.logins = logins
+    if logState != "" then found.logState = logState
+    if extra != null then
+        if extra.hasIndex("type") and extra.type != "" then found.type = extra.type
+        if extra.hasIndex("mailId") and extra.mailId != "" then found.mailId = extra.mailId
+        if extra.hasIndex("client") and extra.client != "" then found.client = extra.client
+        if extra.hasIndex("wantUser") and extra.wantUser != "" then found.wantUser = extra.wantUser
+        if extra.hasIndex("answered") then found.answered = extra.answered
+    end if
+    err = saveRoutes(routes)
+    if err != "" then
+        print("  <color=#FFAA00>(couldn't save route: " + err + ")</color>")
+    else
+        verb = "updated"
+        if isNew then verb = "saved"
+        print("  <color=#888888>route " + verb + ": " + pub + " -> " + local + " [" + found.logState + "]</color>")
+    end if
+    return err
+end function
+
+// Update the log state of the saved route(s) for a victim IP (used by a no-arg
+// clean that only knows the victim, not the public IP).
+updateRouteLog = function(local, state)
+    if state == "" then return
+    routes = loadRoutes()
+    hit = false
+    for r in routes
+        if r.local == local then
+            r.logState = state
+            hit = true
+        end if
+    end for
+    if not hit then return
+    saveRoutes(routes)
+    print("  <color=#888888>route log state -> " + state + "</color>")
+end function
+
+routeReply = function(r)
+    for c in r.logins
+        if r.wantUser != "" then
+            if c.user == r.wantUser and c.pass != "" then return c.user + " " + c.pass
+        else if c.pass != "" then
+            return c.user + " " + c.pass
+        end if
+    end for
+    return ""
+end function
+
+showRoutesWindow = function(routes)
+    win = create_window("ReCoil - saved routes", 520, 420)
+    if win == null then return
+    col = win.add_column("cR")
+    col.add_label("rHdr", "Saved routes (" + routes.len + ") - vault: " + ROUTES_PATH)
+    i = 0
+    for r in routes
+        head = r.pub + " -> " + r.local + "   [" + r.logState + "]"
+        if r.wantUser != "" then head = head + "  user:" + r.wantUser
+        col.add_label("rh" + i, head)
+        rep = routeReply(r)
+        if rep != "" then
+            col.add_input("ri" + i, rep, 0)
+        else if r.logins.len == 0 then
+            col.add_label("rn" + i, "   (no logins cracked - needs root/priv-esc)")
+        else
+            col.add_label("rn" + i, "   (no usable login)")
+        end if
+        i = i + 1
+        if i >= 20 then break
+    end for
+    btn = col.add_button("rClose", "Close")
+    print("  <color=#888888>(close this window to carry on)</color>")
+    win.show
+    while true
+        ev = win.wait_event
+        if ev == null then continue
+        if ev.type == "close" then return
+        if ev.type == "click" and ev.id == "rClose" then
+            win.close
+            return
+        end if
+    end while
+end function
+
+doRoutes = function(sub)
+    routes = loadRoutes()
+    if sub == "clear" then
+        saveRoutes([])
+        print("<color=#FFAA00>Cleared all saved routes.</color>")
+        return
+    end if
+    if routes.len == 0 then
+        print("<color=#FFAA00>No saved routes yet. creds and clean save them automatically.</color>")
+        print("  (seed by hand with: creds <pubIp> <localIp> [user])")
+        return
+    end if
+    print("<color=#55FFFF>Saved routes (" + routes.len + "):</color>")
+    print("  " + pad("public", 17) + pad("victim", 17) + pad("via", 25) + pad("log", 13) + "reply")
+    for r in routes
+        rep = routeReply(r)
+        if rep == "" then rep = "-"
+        print("  " + pad(r.pub, 17) + pad(r.local, 17) + pad(r.via, 25) + pad(r.logState, 13) + rep)
+    end for
+    print("  <color=#888888>'clean <public> <victim>' re-enters a route to wipe its log; 'routes clear' empties the list.</color>")
+    showRoutesWindow(routes)
+end function
 
 // ---------- small helpers --------------------------------------------
 pad = function(s, n)
@@ -291,14 +503,17 @@ getAccess = function(pubIp, localIp)
         if r == null then continue
         if r.readable then
             print("  <color=#55FF55>" + label + " gave full read access (" + r.kind + ")</color>")
-            return {"ok": 1, "kind": r.kind, "val": r.val, "readable": true}
+            return {"ok": 1, "kind": r.kind, "val": r.val, "readable": true, "via": label}
         end if
-        if best == null then best = r
+        if best == null then
+            r.via = label
+            best = r
+        end if
         print("  <color=#FFAA00>" + label + " gave limited access - trying for better ...</color>")
     end for
 
     if localIp == "" then
-        if best != null then return {"ok": 1, "kind": best.kind, "val": best.val, "readable": best.readable}
+        if best != null then return {"ok": 1, "kind": best.kind, "val": best.val, "readable": best.readable, "via": best.via}
         return {"ok": 0, "msg": "No working exploit found on " + pubIp + "."}
     end if
 
@@ -323,14 +538,17 @@ getAccess = function(pubIp, localIp)
         if r == null then continue
         if r.readable then
             print("  <color=#55FF55>bounce via " + bl.via + " reached " + localIp + " with read access (" + r.kind + ")</color>")
-            return {"ok": 1, "kind": r.kind, "val": r.val, "readable": true}
+            return {"ok": 1, "kind": r.kind, "val": r.val, "readable": true, "via": bl.via + " (bounce)"}
         end if
-        if best == null then best = r
+        if best == null then
+            r.via = bl.via + " (bounce)"
+            best = r
+        end if
         print("  <color=#FFAA00>" + bl.via + " reached " + localIp + " but only limited access - trying more ...</color>")
     end for
 
     if best != null then
-        return {"ok": 1, "kind": best.kind, "val": best.val, "readable": false}
+        return {"ok": 1, "kind": best.kind, "val": best.val, "readable": false, "via": best.via}
     end if
     return {"ok": 0, "msg": "Couldn't reach " + localIp + " by a single bounce - it's likely 2+ hops deep. Run 'map " + pubIp + "' to see the path; a multi-hop pivot is the next build."}
 end function
@@ -438,10 +656,15 @@ doCreds = function(pubIp, localIp, wantUser)
     end if
     // getAccess already tried EVERY vuln and entry service for one that can read
     // /etc/passwd. If none could, we hold only a limited login (e.g. guest).
+    via = ""
+    if acc.hasIndex("via") then via = acc.via
     if not acc.readable then
         print("  <color=#FFAA00>Best access on " + shownIp + " is a limited " + acc.kind + " that can't read /etc/passwd.</color>")
         print("  <color=#FFAA00>No vuln here granted a passwd-reading user - this one needs root/privilege escalation.</color>")
         print("  <color=#888888>The access is held: try 'clean' here, or the priv-esc step when it lands.</color>")
+        // Still remember the route (we got in; a log entry likely exists) so it
+        // can be revisited for cleaning / escalation later.
+        upsertRoute(pubIp, shownIp, via, [], "needs_clean", {"type": "creds", "wantUser": wantUser})
         return
     end if
     pf = rcomp.File("/etc/passwd")
@@ -499,6 +722,9 @@ doCreds = function(pubIp, localIp, wantUser)
         print("  <color=#55FF55>Reply (any-user mission): " + reply + "</color>")
         print("  <color=#888888>If the mission names a specific user, reply with THAT user's line above - not this one.</color>")
     end if
+    // Remember the route with its cracked logins so the machine can be
+    // revisited (to clean the log) without re-cracking from scratch.
+    upsertRoute(pubIp, shownIp, via, creds, "needs_clean", {"type": "creds", "wantUser": wantUser})
     showCredsWindow(shownIp, creds, reply, wantUser)
     print("  <color=#55FF55>done - " + creds.len + " credential(s).</color>")
 end function
@@ -599,15 +825,18 @@ LOG_PATH = "/var/system.log"
 
 // Show, then empty, /var/system.log on one computer; verify by re-reading so
 // "cleaned" is only printed when the log is actually empty afterwards.
+// Returns a log-state string for the route record: "empty" | "unreadable" |
+// "needs_clean" (no write access) | "cleaned".
 cleanMachine = function(comp, label)
     lf = comp.File(LOG_PATH)
     if lf == null then
         print("  " + label + ": no " + LOG_PATH + " (nothing to clean).")
-        return
+        return "empty"
     end if
     // Show what's there first, so one run reveals what a bounce leaves behind.
     // Tell an empty log apart from one we simply can't read.
     readable = (not lf.is_binary) and (lf.has_permission("r") == 1)
+    wasEmpty = false
     if not readable then
         reason = "no read access"
         if lf.is_binary then reason = "binary/unreadable"
@@ -617,6 +846,7 @@ cleanMachine = function(comp, label)
         if before == null then before = ""
         nLines = 0
         if before != "" then nLines = before.split(char(10)).len
+        if before == "" then wasEmpty = true
         print("  <color=#55FFFF>" + label + "</color>  " + LOG_PATH + "  (" + nLines + " line(s))")
         if before == "" then
             print("    <color=#55FF55>(log is empty - nothing logged here)</color>")
@@ -629,12 +859,14 @@ cleanMachine = function(comp, label)
     // Empty it (overwrite - more reliable than delete; protected files refuse delete).
     if not lf.has_permission("w") then
         print("  <color=#FFAA00>  can't clean " + label + " - no write access to the log (needs root).</color>")
-        return
+        if readable and wasEmpty then return "empty"
+        if not readable then return "unreadable"
+        return "needs_clean"
     end if
     res = lf.set_content("")
     if typeof(res) == "string" and res.len > 0 then   // non-empty string = error
         print("  <color=#FF5555>  clean failed on " + label + ": " + res + "</color>")
-        return
+        return "needs_clean"
     end if
     // Verify by re-reading.
     lf2 = comp.File(LOG_PATH)
@@ -652,14 +884,16 @@ cleanMachine = function(comp, label)
         if sh.len > 400 then sh = sh[:400] + " ...[truncated]"
         print(sh)
     end if
+    return "cleaned"
 end function
 
 doClean = function(pubIp, localIp)
     acc = null
     label = ""
+    cleanVia = ""
     if pubIp == "" then
         if lastAccess == null then
-            print("<color=#FFAA00>No target yet - run creds/exploit first, or: clean <pubIp> <localIp></color>")
+            print("<color=#FFAA00>No target yet - run creds/exploit first, or: clean <pubIp> <localIp>  ('routes' lists saved ones)</color>")
             return
         end if
         acc = lastAccess
@@ -674,6 +908,7 @@ doClean = function(pubIp, localIp)
             print("  <color=#FF5555>" + a.msg + "</color>")
             return
         end if
+        if a.hasIndex("via") then cleanVia = a.via
         acc = {"kind": a.kind, "val": a.val, "ip": label}
         globals.lastAccess = acc
     end if
@@ -682,8 +917,16 @@ doClean = function(pubIp, localIp)
         print("  <color=#FF5555>No computer handle to clean (got a " + acc.kind + ").</color>")
         return
     end if
-    cleanMachine(comp, label)
+    state = cleanMachine(comp, label)
     print("  <color=#888888>only this machine is cleaned - routers on the path keep their own logs (route-wide cleaning + priv-esc come next).</color>")
+    // Record the log state on the route. With explicit IPs we know the public
+    // IP (and the way in), so upsert; for a no-arg clean we only know the
+    // victim IP, so update the matching route by that.
+    if pubIp != "" then
+        upsertRoute(pubIp, label, cleanVia, [], state, {"type": "creds"})
+    else
+        updateRouteLog(label, state)
+    end if
 end function
 
 // ---------- command loop ---------------------------------------------
@@ -709,6 +952,8 @@ while true
         print("  exploit <ip> [localIp]        land a shell and report")
         print("  clean [pubIp] [localIp]       show + wipe /var/system.log on the")
         print("                                target (no args = last target)")
+        print("  routes [clear]                list saved routes (remembered across")
+        print("                                runs); 'routes clear' empties them")
         print("  ports                         reprint last scan")
         print("  info                current target / last shell")
         print("  clear               clear screen")
@@ -774,6 +1019,10 @@ while true
             if tok.len >= 3 and is_valid_ip(tok[2]) == 1 then clip = tok[2]
             doClean(cpub, clip)
         end if
+    else if cmd == "routes" then
+        sub = ""
+        if tok.len >= 2 then sub = tok[1].lower
+        doRoutes(sub)
     else if cmd == "info" then
         if targetIp == "" then
             print("target: (none)")
