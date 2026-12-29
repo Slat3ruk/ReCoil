@@ -364,7 +364,7 @@ getAccess = function(pubIp, localIp)
     if best != null then
         return {"ok": 1, "kind": best.kind, "val": best.val, "readable": false, "via": best.via}
     end if
-    return {"ok": 0, "msg": "Couldn't reach " + localIp + " by a single bounce - it's likely 2+ hops deep. Run 'map " + pubIp + "' to see the path; try 'jump' for the one-hop deep pivot (true multi-hop isn't built yet)."}
+    return {"ok": 0, "msg": "Couldn't reach " + localIp + " by a single bounce - it's likely 2+ hops deep. Run 'map " + pubIp + "' to see the path; 'creds " + pubIp + " " + localIp + "' now does the multi-hop pivot (chains through an intermediate on the victim's own subnet), and 'jump'/'setpass' reuse that pivot to escalate or inject a login."}
 end function
 
 // Resolve a landed result to a computer object, or null.
