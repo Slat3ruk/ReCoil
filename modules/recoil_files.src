@@ -23,9 +23,12 @@ fileTargetTag = function()
     return "?"
 end function
 
-// rwx string for a file/folder node (guarded; "???" if unknown).
+// rwx string for a file/folder node (guarded; "???" if unknown). has_permission is
+// an INTRINSIC METHOD on a game file object, NOT a map key - so it must be CALLED
+// directly; hasIndex("has_permission") is FALSE in-game (same trap as local_ip, v2.9),
+// which is why file browsing came back empty. Read it directly, like canReadPasswd does.
 filePerm = function(node)
-    if node == null or not (node isa map) or not node.hasIndex("has_permission") then return "???"
+    if node == null or not (node isa map) then return "???"
     s = ""
     if node.has_permission("r") == 1 then s = s + "r" else s = s + "-"
     if node.has_permission("w") == 1 then s = s + "w" else s = s + "-"
@@ -35,10 +38,10 @@ end function
 
 printFileRow = function(f)
     if f == null or not (f isa map) then return
-    nm = "?"
-    if f.hasIndex("name") then nm = f.name
+    nm = f.name          // intrinsic - read directly (hasIndex is false in-game)
+    if nm == null then nm = "?"
     extra = ""
-    if f.hasIndex("is_binary") and f.is_binary then extra = "  [bin]"
+    if f.is_binary then extra = "  [bin]"
     print("  <color=#CCCCCC>" + pad(filePerm(f), 4) + " " + nm + extra + "</color>")
 end function
 
@@ -84,25 +87,30 @@ doLs = function(pathArg)
         print("<color=#FFAA00>can't open " + path + " on " + fileTargetTag() + " (no access, or it doesn't exist).</color>")
         return
     end if
-    if node.hasIndex("is_folder") and not node.is_folder then
+    if not node.is_folder then
         // it's a single file - show its own row
         print("<color=#55FFFF>" + fileTargetTag() + ":" + path + "</color>")
         printFileRow(node)
         return
     end if
     print("<color=#55FFFF>" + fileTargetTag() + ":" + path + "</color>")
+    // get_folders/get_files are INTRINSIC METHODS on the game file object, NOT map
+    // keys - call them directly (hasIndex is FALSE for intrinsics in-game, which made
+    // every listing come back empty). Guard the RESULT by isa list.
     folders = []
     files = []
-    if node.hasIndex("get_folders") and node.get_folders isa list then folders = node.get_folders
-    if node.hasIndex("get_files") and node.get_files isa list then files = node.get_files
+    gf = node.get_folders
+    if gf isa list then folders = gf
+    ff = node.get_files
+    if ff isa list then files = ff
     if folders.len == 0 and files.len == 0 then
         print("  <color=#888888>(empty, or listing not permitted here)</color>")
         return
     end if
     for d in folders
         if d == null or not (d isa map) then continue
-        nm = "?"
-        if d.hasIndex("name") then nm = d.name
+        nm = d.name
+        if nm == null then nm = "?"
         print("  <color=#55AAFF>" + pad(filePerm(d), 4) + " " + nm + "/</color>")
     end for
     for f in files
@@ -121,7 +129,7 @@ doCd = function(pathArg)
         print("<color=#FFAA00>no such path on " + fileTargetTag() + ": " + path + "</color>")
         return
     end if
-    if node.hasIndex("is_folder") and not node.is_folder then
+    if not node.is_folder then
         print("<color=#FFAA00>not a folder: " + path + "</color>")
         return
     end if
