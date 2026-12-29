@@ -58,7 +58,7 @@
 //  rights, no shell/SSH needed.
 // =====================================================================
 
-RECOIL_VERSION = "2.28"
+RECOIL_VERSION = "2.29"
 
 // ---------- command-line arguments (handled BEFORE loading libs) ----------
 arg0 = ""
@@ -378,6 +378,17 @@ while true
                     end if
                 end if
                 if jwu.lower == "lines" or jwu.lower == "diag" then jwu = ""   // flags, not a username
+                // `jump <localIp>` (one IP) - resolve the public IP from the live/saved
+                // route so the player needn't retype both. Only when it IS a known
+                // victim local IP; otherwise the single arg stays a direct public target.
+                if jlip == "" and is_valid_ip(jpub) == 1 then
+                    rp = resolvePubFor(jpub)
+                    if rp != "" then
+                        jlip = jpub
+                        jpub = rp
+                        print("<color=#888888>using route " + jpub + " -> " + jlip + " (you gave only the victim IP).</color>")
+                    end if
+                end if
                 doJump(jpub, jlip, jwu)
                 refreshStatus(jpub, jlip)
             end if

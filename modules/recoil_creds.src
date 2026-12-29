@@ -69,10 +69,20 @@ doCreds = function(pubIp, localIp, wantUser)
     // Always keep the handle so 'clean' / escalation can reuse it, even if it
     // can't read passwd. A "file" access is a privileged file handle (no
     // computer object) - we read/write by navigating from it.
-    globals.lastAccess = {"kind": acc.kind, "val": acc.val, "ip": shownIp}
-    if acc.kind == "shell" then
-        globals.lastShell = acc.val
-        globals.lastShellIp = shownIp
+    newAcc = {"kind": acc.kind, "val": acc.val, "ip": shownIp}
+    // Keep-best-access: creds' bounce often returns a read-only COMPUTER. If we
+    // already hold a stronger handle on THIS SAME machine (e.g. a SHELL stashed
+    // by a prior setpass/optArg route-in), don't downgrade it - `term` and the
+    // escalation steps want the shell.
+    prev = globals.lastAccess
+    if prev != null and prev isa map and prev.hasIndex("ip") and prev.ip == shownIp and handleKindRank(prev) > handleKindRank(newAcc) then
+        print("  <color=#888888>keeping the stronger " + prev.kind + " handle already held on " + shownIp + " (not downgrading to this " + acc.kind + ").</color>")
+    else
+        globals.lastAccess = newAcc
+        if acc.kind == "shell" then
+            globals.lastShell = acc.val
+            globals.lastShellIp = shownIp
+        end if
     end if
     // Is this access confirmed to be ON the target machine? A computer/shell whose
     // local_ip == the target is verified (the proven-paid missions all matched).

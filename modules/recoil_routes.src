@@ -140,6 +140,18 @@ routeByIndex = function(n)
     return routes[n - 1]
 end function
 
+// Given just a victim LOCAL IP, find its PUBLIC IP (the foothold/front) so the
+// player can type `jump <localIp>` without repeating both IPs. Checks the live
+// route first (the header's current pub->victim), then the saved route store.
+resolvePubFor = function(localIp)
+    if localIp == "" then return ""
+    if globals.routeVictim == localIp and globals.routePub != "" then return globals.routePub
+    for r in loadRoutes()
+        if r.local == localIp then return r.pub
+    end for
+    return ""
+end function
+
 routeReply = function(r)
     for c in r.logins
         if r.wantUser != "" then
