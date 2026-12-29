@@ -58,7 +58,7 @@
 //  rights, no shell/SSH needed.
 // =====================================================================
 
-RECOIL_VERSION = "2.22"
+RECOIL_VERSION = "2.23"
 
 // ---------- command-line arguments (handled BEFORE loading libs) ----------
 arg0 = ""
@@ -2153,31 +2153,44 @@ deepPivotShell = function(pubIp, localIp)
     return vsh
 end function
 
-// Classify one optArg-probe result and (if usable) hand back an access handle.
+// Classify one optArg-probe result. CRITICAL: an exploit on a forwarded service
+// lib lands on THAT lib's host (often the foothold), not necessarily the victim -
+// so a computer/shell is only a real route IN when its local_ip == the victim's.
+// "onVictim" gates whether we may hand the handle to creds/nuke. A file handle has
+// no local_ip, so it cannot be machine-verified (verifiable=false) and is never
+// auto-stashed for the victim.
 argResultInfo = function(res, victimIp)
     ty = typeof(res)
-    if ty == "number" then return {"txt": classifyNum(res, victimIp), "useful": false, "readsPasswd": false, "acc": null}
-    if res == null then return {"txt": "null (no access)", "useful": false, "readsPasswd": false, "acc": null}
+    if ty == "number" then return {"txt": classifyNum(res, victimIp), "useful": false, "readsPasswd": false, "acc": null, "onVictim": false, "verifiable": false}
+    if res == null then return {"txt": "null (no access)", "useful": false, "readsPasswd": false, "acc": null, "onVictim": false, "verifiable": false}
     if ty == "shell" then
         hc = res.host_computer
         ip = "?"
         if hc != null then ip = hc.local_ip
         rp = (hc != null and canReadPasswd(hc))
         acc = {"kind": "shell", "val": res, "ip": ip}
-        return {"txt": "SHELL on " + ip + " (reads_passwd=" + rp + ", priv=" + resolvePriv(acc) + ")", "useful": true, "readsPasswd": rp, "acc": acc}
+        onV = (ip == victimIp)
+        return {"txt": "SHELL on " + ip + " " + matchTag(ip, victimIp) + " (reads_passwd=" + rp + ", priv=" + resolvePriv(acc) + ")", "useful": true, "readsPasswd": rp, "acc": acc, "onVictim": onV, "verifiable": true}
     end if
     if ty == "computer" then
         ip = res.local_ip
         rp = canReadPasswd(res)
         acc = {"kind": "computer", "val": res, "ip": ip}
-        return {"txt": "COMPUTER on " + ip + " (reads_passwd=" + rp + ", priv=" + resolvePriv(acc) + ")", "useful": true, "readsPasswd": rp, "acc": acc}
+        onV = (ip == victimIp)
+        return {"txt": "COMPUTER on " + ip + " " + matchTag(ip, victimIp) + " (reads_passwd=" + rp + ", priv=" + resolvePriv(acc) + ")", "useful": true, "readsPasswd": rp, "acc": acc, "onVictim": onV, "verifiable": true}
     end if
     if ty == "file" then
         rp = canReadPasswdFile(res)
         acc = {"kind": "file", "val": res, "ip": ""}
-        return {"txt": "FILE handle (reads_passwd=" + rp + ", priv=" + resolvePriv(acc) + ")", "useful": true, "readsPasswd": rp, "acc": acc}
+        return {"txt": "FILE handle, no local_ip - machine NOT verifiable (reads_passwd=" + rp + ", priv=" + resolvePriv(acc) + ")", "useful": true, "readsPasswd": rp, "acc": acc, "onVictim": false, "verifiable": false}
     end if
-    return {"txt": ty, "useful": false, "readsPasswd": false, "acc": null}
+    return {"txt": ty, "useful": false, "readsPasswd": false, "acc": null, "onVictim": false, "verifiable": false}
+end function
+
+// Short tag for a landed IP vs the requested victim IP.
+matchTag = function(ip, victimIp)
+    if ip == victimIp then return "<color=#55FF55>[TARGET MATCH]</color>"
+    return "<color=#FFAA00>[NOT the target " + victimIp + "]</color>"
 end function
 
 // Burt's route-in experiment: the `*`-arg vulns need an optArg; per the API doc a
@@ -2214,8 +2227,10 @@ argProbe = function(pubIp, localIp)
     end if
     budget = ARG_BUDGET
     tried = 0
-    hits = 0
-    best = null
+    onVictim = 0        // usable handles that landed ON the victim (local_ip match)
+    elsewhereHits = 0   // usable computer/shell on a DIFFERENT machine (wrong box)
+    unverifHits = 0     // usable file handle, no local_ip - can't prove it's the victim
+    best = null         // victim-matching handle only
     bestReadable = null
     seenZone = {}
     for L in libs
@@ -2230,22 +2245,37 @@ argProbe = function(pubIp, localIp)
             info = argResultInfo(res, localIp)
             print("  <color=#888888>    [" + L.src + "] '" + pr.zone + "' + " + localIp + " => " + info.txt + "</color>")
             if info.useful then
-                hits = hits + 1
-                if best == null then best = info.acc
-                if info.readsPasswd and bestReadable == null then bestReadable = info.acc
+                if info.onVictim then
+                    // a verified victim handle - the real route in
+                    onVictim = onVictim + 1
+                    if best == null then best = info.acc
+                    if info.readsPasswd and bestReadable == null then bestReadable = info.acc
+                else if info.verifiable then
+                    // computer/shell, but NOT the victim (e.g. the foothold) - never stash
+                    elsewhereHits = elsewhereHits + 1
+                else
+                    // file handle: no local_ip to check against the victim
+                    unverifHits = unverifHits + 1
+                end if
             end if
         end for
     end for
     final = best
     if bestReadable != null then final = bestReadable
-    print("  <color=#888888>  optArg probe: fired " + tried + ", usable handles " + hits + ".</color>")
+    print("  <color=#888888>  optArg probe: fired " + tried + " - on-victim " + onVictim + ", other-machine " + elsewhereHits + ", unverifiable-file " + unverifHits + ".</color>")
     if final != null then
         globals.lastAccess = final
-        print("  <color=#55FF55>  optArg ROUTE IN: a *-arg vuln returned usable access on " + localIp + " (priv " + resolvePriv(final) + ") - stashed as lastAccess. Now try 'creds " + pubIp + " " + localIp + "' (read passwd) or, if root, 'nuke'.</color>")
+        print("  <color=#55FF55>  optArg ROUTE IN (machine-verified): a *-arg vuln returned access ON the victim " + localIp + " (priv " + resolvePriv(final) + ") - stashed as lastAccess. Now try 'creds " + pubIp + " " + localIp + "' (read passwd) or, if root, 'nuke'.</color>")
+        return final
+    end if
+    // Nothing landed on the victim. Be honest about what we DID get.
+    if elsewhereHits > 0 or unverifHits > 0 then
+        print("  <color=#FFAA00>  optArg probe: handles came back, but NONE were the victim " + localIp + " - they landed on another machine (the foothold's own subnet) or were unverifiable file handles. NOT stashed, so creds/nuke won't touch the wrong box.</color>")
+        print("  <color=#FFAA00>  Those *-arg vulns live on the foothold's forwarded services, which exploit the foothold's LAN, not the victim's deeper subnet. No computer-exploit route reaches " + localIp + " this way - the password-reset lever is the remaining route for this target.</color>")
     else
         print("  <color=#FFAA00>  optArg probe: no *-arg vuln returned a usable handle on " + localIp + " (numbers = failed/needs-a-different-arg). Report the lines above.</color>")
     end if
-    return final
+    return null
 end function
 
 doJump = function(pubIp, localIp, wantUser)
