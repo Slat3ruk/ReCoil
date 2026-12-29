@@ -57,10 +57,10 @@ replayLever = function(pub, local, win)
         acc = {"kind": r.kind, "val": r.val, "ip": local}
         if not r.readable then
             // a limited handle is still a re-entry (term/clean) - keep it, no passwd
-            return {"acc": acc, "victimRead": null}
+            return {"acc": acc, "victimRead": null, "readable": false, "verified": false, "realIp": ""}
         end if
         globals.winLever = {"mode": mode, "port": port, "zone": globals.winZone, "arg": win.arg}
-        return {"acc": acc, "victimRead": acc}
+        return {"acc": acc, "victimRead": acc, "readable": true, "verified": r.verified, "realIp": r.realIp}
     else if mode == "optArg" then
         // the *-arg route needs an INSIDE-the-LAN vantage: anchor metaxploit on the
         // foothold, then net_use the victim's own lib and fire with the LAN IP.
@@ -81,7 +81,7 @@ replayLever = function(pub, local, win)
         acc = res.best
         if acc == null then acc = res.bestRead
         globals.winLever = {"mode": "optArg", "port": port, "zone": globals.winZone, "arg": arg}
-        return {"acc": acc, "victimRead": res.bestRead}
+        return {"acc": acc, "victimRead": res.bestRead, "readable": res.bestRead != null, "verified": true, "realIp": local}
     end if
     return null
 end function
@@ -127,6 +127,42 @@ tryCachedLever = function(pub, local)
     end if
     print("  <color=#888888>  cached path re-held a " + res.acc.kind + " on " + local + " (no passwd read - creds will probe on).</color>")
     return null
+end function
+
+// creds FRONT-DOOR fast-path (v2.44 fix): called at the TOP of doCreds, BEFORE the
+// full getAccess sweep. If a saved route for pub+local carries a winning lever, replay
+// it FIRST; when the replay re-reads /etc/passwd, return a getAccess-shaped acc so
+// doCreds proceeds without ever re-firing the whole direct+bounce sweep. Returns null
+// (so doCreds falls back to the full getAccess) when there's no cache, the replay
+// didn't land, or it re-held only a limited handle. (Pre-v2.44 the cache was consulted
+// only AFTER getAccess had already re-swept, so a crackable repeat target re-swept every
+// time - exactly Burt's "re-discovering the route a million times".)
+credsCachedAccess = function(pub, local)
+    r = null
+    for rt in loadRoutes()
+        if rt.pub == pub and rt.local == local then
+            r = rt
+            break
+        end if
+    end for
+    if r == null or not r.hasIndex("win") or r.win == "" then return null
+    win = decWin(r.win)
+    if win.mode == "" then return null
+    print("  <color=#888888>known route (cached " + win.mode + ":" + win.port + ") - replaying the saved way in first, skipping the full sweep ...</color>")
+    res = replayLever(pub, local, win)
+    if res == null then
+        print("  <color=#FFAA00>  cached path didn't land - running the full probe instead.</color>")
+        return null
+    end if
+    if not res.readable then
+        print("  <color=#888888>  cached path re-held only a limited handle - running the full probe for a passwd-reader.</color>")
+        return null
+    end if
+    stashGoAccess(res, local)
+    if globals.winLever != null then upsertRoute(pub, local, "", [], "", {"win": encWin(globals.winLever)})
+    rd = res.victimRead
+    print("  <color=#55FF55>  cached way in worked - passwd-reading " + rd.kind + " re-held on " + local + " (full sweep skipped).</color>")
+    return {"ok": 1, "kind": rd.kind, "val": rd.val, "readable": true, "verified": res.verified, "realIp": res.realIp, "via": "cached lever (" + win.mode + ")"}
 end function
 
 // `go <#N>` / `go <pub> <local>`: re-enter a saved target at the access we last
