@@ -25,40 +25,36 @@ end function
 // listing isn't a clean pair of lists) must NEVER crash the run - every access
 // is guarded and anything unexpected returns null (= "not usable"), so the
 // caller just moves on to the next vuln.
+// NOTE: path/parent/is_folder/get_folders/get_files/name are INTRINSIC METHODS on a
+// game file object, NOT map keys - so they must be CALLED directly; hasIndex(...) is
+// FALSE for them in-game (the local_ip trap, v2.9), which silently broke this walk.
+// We keep the null + `isa map` guards (a game file object passes `isa map`) and the
+// 64-step guard so an unexpected handle still returns null rather than crashing.
 fileResolve = function(fileHandle, path)
     if fileHandle == null then return null
     if not (fileHandle isa map) then return null
-    if not fileHandle.hasIndex("path") then return null
     root = fileHandle
     guard = 0
     while root.path != "/"
-        if not root.hasIndex("parent") then return null
         root = root.parent
         if root == null then return null
         if not (root isa map) then return null
-        if not root.hasIndex("path") then return null
         guard = guard + 1
         if guard > 64 then return null
     end while
     current = root
     for segment in path.split("/")
         if segment == "" or segment == "." then continue
-        if not current.hasIndex("is_folder") then return null
         if not current.is_folder then return null
         kids = []
-        if current.hasIndex("get_folders") then
-            gf = current.get_folders
-            if gf isa list then kids = kids + gf
-        end if
-        if current.hasIndex("get_files") then
-            gfi = current.get_files
-            if gfi isa list then kids = kids + gfi
-        end if
+        gf = current.get_folders
+        if gf isa list then kids = kids + gf
+        gfi = current.get_files
+        if gfi isa list then kids = kids + gfi
         found = null
         for f in kids
             if f == null then continue
             if not (f isa map) then continue
-            if not f.hasIndex("name") then continue
             if f.name == segment then
                 found = f
                 break
@@ -75,8 +71,7 @@ canReadPasswdFile = function(fileHandle)
     pf = fileResolve(fileHandle, "/etc/passwd")
     if pf == null then return false
     if not (pf isa map) then return false
-    if pf.hasIndex("is_binary") and pf.is_binary then return false
-    if not pf.hasIndex("has_permission") then return false
+    if pf.is_binary then return false          // intrinsics - call directly
     if pf.has_permission("r") != 1 then return false
     return true
 end function
@@ -115,9 +110,11 @@ diagResult = function(mode, zone, res, rt, localIp)
             info = "passwd walk FAILED (can't resolve /etc/passwd from this handle)"
         else
             rb = "?"
-            if pf isa map and pf.hasIndex("is_binary") then rb = "" + pf.is_binary
             rp = "?"
-            if pf isa map and pf.hasIndex("has_permission") then rp = "" + pf.has_permission("r")
+            if pf isa map then
+                rb = "" + pf.is_binary            // intrinsics - call directly
+                rp = "" + pf.has_permission("r")
+            end if
             info = "passwd walk OK, is_binary=" + rb + " read_perm=" + rp
         end if
     else
@@ -141,19 +138,21 @@ end function
 // "root" / "<username>" / "guest" / "unknown". root = writable "/"; else a
 // writable non-guest home = that user; else a writable guest home = "guest". Works
 // off any handle (computer/shell/file) via accFile. All reads hasIndex-guarded.
+// has_permission/get_folders/name are INTRINSIC METHODS - call them DIRECTLY. The old
+// hasIndex guards were FALSE in-game (local_ip trap, v2.9), so resolvePriv ALWAYS
+// returned "unknown" - that's why every route/handle showed priv "unknown" even when
+// creds confirmed root. Keep null + `isa map` guards so a bad handle returns "unknown".
 resolvePriv = function(acc)
     rootf = accFile(acc, "/")
     if rootf == null or not (rootf isa map) then return "unknown"
-    if rootf.hasIndex("has_permission") and rootf.has_permission("w") == 1 then return "root"
+    if rootf.has_permission("w") == 1 then return "root"
     homef = accFile(acc, "/home")
     guestWritable = false
-    if homef != null and homef isa map and homef.hasIndex("get_folders") then
+    if homef != null and homef isa map then
         gf = homef.get_folders
         if gf isa list then
             for d in gf
                 if d == null or not (d isa map) then continue
-                if not d.hasIndex("name") then continue
-                if not d.hasIndex("has_permission") then continue
                 w = (d.has_permission("w") == 1)
                 if d.name == "guest" then
                     if w then guestWritable = true
