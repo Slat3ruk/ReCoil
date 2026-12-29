@@ -23,6 +23,9 @@
 //                              (creds <ip>  with one IP = direct target, no
 //                              LAN check.)
 //    exploit <ip> [localIp]    Just land a shell and report what you got.
+//    clean [pubIp] [localIp]   Show, then wipe, /var/system.log on the target
+//                              (overwrites it; needs write access = usually root).
+//                              No args = the last machine you accessed.
 //    ports                     Reprint the last scan.
 //    info                      Show current target / last shell.
 //    help                      This list.   clear   exit
@@ -41,7 +44,7 @@
 //  manual is ground truth. scan/ports use already-proven APIs.
 // =====================================================================
 
-RECOIL_VERSION = "2.1"
+RECOIL_VERSION = "2.2"
 
 // ---------- command-line arguments (handled BEFORE loading libs) ----------
 arg0 = ""
@@ -58,6 +61,7 @@ if arg0 == "-h" or arg0 == "--help" or arg0 == "-help" or arg0 == "help" then
     print("                                 (bouncing through the LAN if needed),")
     print("                                 read /etc/passwd, decipher, show a window.")
     print("  exploit <ip> [localIp]         Land a shell and report what you got.")
+    print("  clean [pubIp] [localIp]        Show + wipe /var/system.log on target.")
     print("  ports   info   help   clear   exit")
     print("")
     print("Needs metaxploit.so and crypto.so next to this script or in /lib")
@@ -91,6 +95,7 @@ targetIp = ""        // last scanned ip
 scanRows = []        // list of maps {num, service, version, closed}
 lastShell = null     // a shell object landed by exploit/creds
 lastShellIp = ""
+lastAccess = null    // {kind, val, ip} of the last machine we gained access to
 
 // ---------- small helpers --------------------------------------------
 pad = function(s, n)
@@ -384,6 +389,7 @@ doCreds = function(pubIp, localIp, wantUser)
     end if
     shownIp = localIp
     if shownIp == "" then shownIp = pubIp
+    globals.lastAccess = {"kind": acc.kind, "val": acc.val, "ip": shownIp}
     if acc.kind == "shell" then
         globals.lastShell = acc.val
         globals.lastShellIp = shownIp
@@ -448,6 +454,7 @@ doExploit = function(ip, localIp)
     end if
     shownIp = localIp
     if shownIp == "" then shownIp = ip
+    globals.lastAccess = {"kind": acc.kind, "val": acc.val, "ip": shownIp}
     print("  <color=#55FF55>Got a " + acc.kind + " on " + shownIp + ".</color>")
     if acc.kind == "shell" then
         globals.lastShell = acc.val
@@ -526,6 +533,93 @@ doMap = function(ip)
     end if
 end function
 
+// ---------- log cleaner ----------------------------------------------
+LOG_PATH = "/var/system.log"
+
+// Show, then empty, /var/system.log on one computer; verify by re-reading so
+// "cleaned" is only printed when the log is actually empty afterwards.
+cleanMachine = function(comp, label)
+    lf = comp.File(LOG_PATH)
+    if lf == null then
+        print("  " + label + ": no " + LOG_PATH + " (nothing to clean).")
+        return
+    end if
+    // Show what's there first, so one run reveals what a bounce leaves behind.
+    before = ""
+    if not lf.is_binary and lf.has_permission("r") then
+        before = lf.get_content
+        if before == null then before = ""
+    end if
+    nLines = 0
+    if before != "" then nLines = before.split(char(10)).len
+    print("  <color=#55FFFF>" + label + "</color>  " + LOG_PATH + "  (" + nLines + " line(s))")
+    if before != "" then
+        shown = before
+        if shown.len > 1000 then shown = shown[:1000] + " ...[truncated]"
+        print(shown)
+    else
+        print("    (empty or unreadable)")
+    end if
+    // Empty it (overwrite - more reliable than delete; protected files refuse delete).
+    if not lf.has_permission("w") then
+        print("  <color=#FFAA00>  can't clean " + label + " - no write access to the log (needs root).</color>")
+        return
+    end if
+    res = lf.set_content("")
+    if typeof(res) == "string" and res.len > 0 then   // non-empty string = error
+        print("  <color=#FF5555>  clean failed on " + label + ": " + res + "</color>")
+        return
+    end if
+    // Verify by re-reading.
+    lf2 = comp.File(LOG_PATH)
+    after = ""
+    if lf2 != null then
+        after = lf2.get_content
+        if after == null then after = ""
+    end if
+    if after == "" then
+        print("  <color=#55FF55>  cleaned " + label + " - log is now empty.</color>")
+    else
+        aLines = after.split(char(10)).len
+        print("  <color=#FFAA00>  emptied " + label + ", but the log already shows " + aLines + " new line(s) (likely this very action):</color>")
+        sh = after
+        if sh.len > 400 then sh = sh[:400] + " ...[truncated]"
+        print(sh)
+    end if
+end function
+
+doClean = function(pubIp, localIp)
+    acc = null
+    label = ""
+    if pubIp == "" then
+        if lastAccess == null then
+            print("<color=#FFAA00>No target yet - run creds/exploit first, or: clean <pubIp> <localIp></color>")
+            return
+        end if
+        acc = lastAccess
+        label = acc.ip
+        print("<color=#55FFFF>ReCoil clean @ " + label + " (last target)</color>")
+    else
+        label = localIp
+        if label == "" then label = pubIp
+        print("<color=#55FFFF>ReCoil clean @ " + label + "</color>")
+        a = getAccess(pubIp, localIp)
+        if a.ok == 0 then
+            print("  <color=#FF5555>" + a.msg + "</color>")
+            return
+        end if
+        acc = {"kind": a.kind, "val": a.val, "ip": label}
+        globals.lastAccess = acc
+    end if
+    comp = accessComputer(acc)
+    if comp == null then
+        print("  <color=#FF5555>No computer handle to clean (got a " + acc.kind + ").</color>")
+        return
+    end if
+    cleanMachine(comp, label)
+    print("  <color=#888888>only this machine is cleaned - routers on the path keep their own logs (route-wide cleaning + priv-esc come next).</color>")
+end function
+
 // ---------- command loop ---------------------------------------------
 print("<color=#55FFFF>ReCoil v" + RECOIL_VERSION + "</color> - integrated hack tool. Type 'help' for commands, 'exit' to quit.")
 
@@ -547,6 +641,8 @@ while true
         print("  creds <pubIp> <localIp> [user]  exploit the right machine (bounces")
         print("                                through the LAN) -> decipher (window)")
         print("  exploit <ip> [localIp]        land a shell and report")
+        print("  clean [pubIp] [localIp]       show + wipe /var/system.log on the")
+        print("                                target (no args = last target)")
         print("  ports                         reprint last scan")
         print("  info                current target / last shell")
         print("  clear               clear screen")
@@ -602,6 +698,15 @@ while true
             lip = ""
             if tok.len >= 3 and is_valid_ip(tok[2]) == 1 then lip = tok[2]
             doExploit(tok[1], lip)
+        end if
+    else if cmd == "clean" then
+        if tok.len < 2 then
+            doClean("", "")
+        else
+            cpub = tok[1]
+            clip = ""
+            if tok.len >= 3 and is_valid_ip(tok[2]) == 1 then clip = tok[2]
+            doClean(cpub, clip)
         end if
     else if cmd == "info" then
         if targetIp == "" then
