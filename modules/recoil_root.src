@@ -249,6 +249,50 @@ loginShell = function(pubIp, boxIp, acc, onlyUser)
     return loginShellWith(pubIp, boxIp, creds)
 end function
 
+// Full shell-landing ladder (v2.62): try every lever we have to land a VERIFIED
+// shell on boxIp, for commands that need one (e.g. fetch scp'ing a binary). Order:
+// a shell already held -> overflow sweep (getVictimShell) -> deep-pivot -> the v2.59
+// credentialed ssh/ftp login -> recover creds via the inside probe then the login
+// again + the v2.61 root-unlock. Returns a raw shell object on boxIp, or null. Reuses
+// the existing levers - no new exploit code - and sets lastShell/lastAccess on success.
+landVictimShell = function(pubIp, boxIp)
+    if boxIp == "" then return null
+    // 1) a shell we already hold on this box
+    if lastShell != null and lastShellIp == boxIp then return lastShell
+    la = globals.lastAccess
+    if la != null and la isa map and la.hasIndex("kind") and la.kind == "shell" and la.hasIndex("ip") and la.ip == boxIp then return la.val
+    // 2) overflow routes: vuln sweep, then deep pivot
+    globals.firedNums = {}
+    globals.skippedDetail = []
+    sh = getVictimShell(pubIp, boxIp)
+    if sh == null then sh = deepPivotShell(pubIp, boxIp)
+    // 3) v2.59 credentialed ssh/ftp login from whatever handle/route creds we have
+    if sh == null then sh = loginShell(pubIp, boxIp, globals.lastAccess, "")
+    // 4) still nothing: recover creds + an unverifiable root handle via the inside
+    //    probe, then retry the login and the v2.61 root-unlock (read-only; the login
+    //    verifies local_ip, so a wrong-box password can't land on the wrong machine).
+    if sh == null then
+        print("  <color=#888888>no shell yet - running the inside probe to recover a login ...</color>")
+        credsInsideProbe(pubIp, boxIp)
+        vr = globals.victimRead
+        if vr != null and vr isa map and vr.hasIndex("ip") and vr.ip == boxIp then sh = loginShell(pubIp, boxIp, vr, "")
+        if sh == null then
+            upw = rootPassFromUnverif(boxIp)
+            if upw != "" then
+                print("  <color=#FFAA00>recovered root's password from an unverifiable handle - trying a verified ssh login (read-only, nothing written through it) ...</color>")
+                sh = loginShellWith(pubIp, boxIp, [{"user": "root", "pass": upw}])
+            end if
+        end if
+    end if
+    if sh != null then
+        globals.lastShell = sh
+        globals.lastShellIp = boxIp
+        globals.lastAccess = {"kind": "shell", "val": sh, "ip": boxIp}
+        clearShellless(boxIp)
+    end if
+    return sh
+end function
+
 doRoot = function(pubIp, localIp)
     tgt = localIp
     if tgt == "" then tgt = pubIp

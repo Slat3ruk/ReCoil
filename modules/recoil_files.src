@@ -653,15 +653,25 @@ doFetch = function(pub, local, pathArg)
         return
     end if
     if node.is_binary then
-        print("  <color=#FFAA00>" + rpath + " is a BINARY file - a content read can't copy it as text.</color>")
+        print("  <color=#FFAA00>" + rpath + " is a BINARY file - a content read can't copy it as text, so scp (a shell method) is needed.</color>")
         sh = null
         if globals.lastShell != null and globals.lastShellIp == acc.ip then sh = globals.lastShell
         if sh == null and acc.kind == "shell" then sh = acc.val
+        // v2.62: no shell held - land one ourselves (overflow sweep + deep-pivot +
+        // the v2.59 ssh-login + the v2.61 root-unlock) before handing off, so a binary
+        // fetch is one command like ded. resolvePubFor fills the public IP for a
+        // 'fetch <path>' on the held target.
+        if sh == null then
+            dpub = pub
+            if dpub == "" then dpub = resolvePubFor(acc.ip)
+            print("  <color=#888888>no shell on the target yet - trying to land one for scp ...</color>")
+            sh = landVictimShell(dpub, acc.ip)
+        end if
         if sh != null then
-            print("  <color=#888888>downloading it with get (scp) via the held shell instead ...</color>")
+            print("  <color=#888888>downloading it with get (scp) via the shell ...</color>")
             doGet(rpath, home_dir)
         else
-            print("  <color=#888888>no shell on the target for scp - get a shell with jump/root, then 'get " + rpath + "'.</color>")
+            print("  <color=#FFAA00>couldn't land a shell on " + fileTargetTag() + " by any lever - scp needs one. If you get a shell another way, run 'get " + rpath + "'.</color>")
         end if
         return
     end if
