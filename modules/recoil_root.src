@@ -299,39 +299,71 @@ landVictimShell = function(pubIp, boxIp)
     return sh
 end function
 
-// v2.66: when the ladder above couldn't reach the target but we're currently on an
-// INTERMEDIATE box (a bounce landed us there, local_ip != the target), land a shell
-// on that intermediate first - reusing the full landVictimShell ladder, which recovers
-// root by ssh-login/root-unlock exactly as `ded` does - then anchor metaxploit on it
-// and net_use the target from inside (pivotThroughHeld). This turns "no shell to anchor
-// from" into "a shell on the intermediate to anchor from", so the honest "deeper than
-// the pivot could reach" is only reported AFTER a real from-inside probe.
+// v2.66: when the ladder above couldn't reach the target but a bounce left us on an
+// INTERMEDIATE box, land a shell on that intermediate first - reusing the full
+// landVictimShell ladder, which recovers root by ssh-login/root-unlock exactly as
+// `ded` does - then anchor metaxploit on it and net_use the target from inside
+// (pivotThroughHeld). Turns "no shell to anchor from" into "a shell on the intermediate
+// to anchor from", so the honest "deeper than the pivot could reach" is only reported
+// AFTER a real from-inside probe.
+// v2.67: a GUEST bounce usually lands a FILE handle, and accessComputer() returns null
+// for a file (no local_ip), so the handle alone can't name the intermediate. The public
+// router's forwarded get_lan_ip values DO name where a bounce lands, regardless of handle
+// type - so resolve intermediate candidates from BOTH the held handle and the router's
+// forwards, and try each until one yields a shell to anchor on.
 // Non-recursive: ltpActive stops the inner landVictimShell from re-entering here, and
-// interIp == targetIp bails (we don't try to pivot a box onto itself).
+// any candidate == targetIp is skipped (we don't try to pivot a box onto itself).
 landThenPivot = function(pubIp, targetIp)
     if targetIp == "" then return null
+    cands = []
+    seen = {}
+    // (1) a readable handle we hold (computer/shell) can name its own box
     la = globals.lastAccess
-    if la == null or not (la isa map) then return null
-    interIp = ""
-    ac = accessComputer(la)
-    if ac != null then
-        lip = ac.local_ip
-        if lip != null and lip != "" then interIp = lip
-    end if
-    if interIp == "" or interIp == targetIp then return null
-    // land / reuse a shell on the intermediate
-    if not (lastShell != null and lastShellIp == interIp) then
-        print("  <color=#55FFFF>  deeper pivot: no shell to anchor on yet - landing one on the intermediate " + interIp + " first (to reach " + targetIp + ") ...</color>")
-        globals.ltpActive = true
-        ish = landVictimShell(pubIp, interIp)
-        globals.ltpActive = false
-        if ish == null then
-            print("  <color=#FFAA00>  deeper pivot: couldn't land a shell on the intermediate " + interIp + " - can't anchor a pivot to " + targetIp + ".</color>")
-            return null
+    if la != null and la isa map then
+        ac = accessComputer(la)
+        if ac != null then
+            lip = ac.local_ip
+            if lip != null and lip != "" and lip != targetIp and not seen.hasIndex(lip) then
+                seen[lip] = 1
+                cands.push(lip)
+            end if
         end if
     end if
-    // now pivotThroughHeld has a real held shell on the intermediate to anchor on
-    return pivotThroughHeld(pubIp, targetIp)
+    // (2) the LAN boxes the public router forwards to - where a bounce lands (works for
+    //     a FILE handle, which has no local_ip of its own)
+    router = get_router(pubIp)
+    if router != null then
+        ports = used_ports(router)
+        if ports != null and typeof(ports) == "list" then
+            for p in ports
+                lanip = p.get_lan_ip
+                if lanip != null and lanip != "" and lanip != targetIp and not seen.hasIndex(lanip) then
+                    seen[lanip] = 1
+                    cands.push(lanip)
+                end if
+            end for
+        end if
+    end if
+    if cands.len == 0 then return null
+    for interIp in cands
+        ish = null
+        if lastShell != null and lastShellIp == interIp then
+            ish = lastShell
+        else
+            print("  <color=#55FFFF>  deeper pivot: no shell to anchor on yet - landing one on the intermediate " + interIp + " first (to reach " + targetIp + ") ...</color>")
+            globals.ltpActive = true
+            ish = landVictimShell(pubIp, interIp)
+            globals.ltpActive = false
+            if ish == null then
+                print("  <color=#FFAA00>  deeper pivot: couldn't land a shell on the intermediate " + interIp + ".</color>")
+            end if
+        end if
+        if ish != null then
+            vsh = pivotThroughHeld(pubIp, targetIp)
+            if vsh != null then return vsh
+        end if
+    end for
+    return null
 end function
 
 doRoot = function(pubIp, localIp)
