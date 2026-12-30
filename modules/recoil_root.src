@@ -410,26 +410,45 @@ landThenPivot = function(pubIp, targetIp)
         end if
     end if
     print("  <color=#888888>[pivot] intermediate candidates: " + cands.join(", ") + "</color>")
-    if cands.len == 0 then return null
-    for interIp in cands
-        ish = null
-        if lastShell != null and shellLocalIp(lastShell) == interIp then
-            ish = lastShell
-            print("  <color=#888888>[pivot] already hold a shell on " + interIp + " - anchoring on it.</color>")
-        else
-            print("  <color=#55FFFF>  deeper pivot: no shell to anchor on yet - landing one on the intermediate " + interIp + " first (to reach " + targetIp + ") ...</color>")
-            globals.ltpActive = true
-            ish = landVictimShell(pubIp, interIp)
-            globals.ltpActive = false
-            if ish == null then
-                print("  <color=#FFAA00>  deeper pivot: couldn't land a shell on the intermediate " + interIp + ".</color>")
+    // remember a shell on an intermediate we hold, for the v2.69 inside-map verdict below
+    verdictShell = null
+    verdictIp = ""
+    if globals.ltpAnchor != null then
+        verdictShell = globals.ltpAnchor.shell
+        verdictIp = globals.ltpAnchor.ip
+    end if
+    if cands.len > 0 then
+        for interIp in cands
+            ish = null
+            if lastShell != null and shellLocalIp(lastShell) == interIp then
+                ish = lastShell
+                print("  <color=#888888>[pivot] already hold a shell on " + interIp + " - anchoring on it.</color>")
+            else
+                print("  <color=#55FFFF>  deeper pivot: no shell to anchor on yet - landing one on the intermediate " + interIp + " first (to reach " + targetIp + ") ...</color>")
+                globals.ltpActive = true
+                ish = landVictimShell(pubIp, interIp)
+                globals.ltpActive = false
+                if ish == null then
+                    print("  <color=#FFAA00>  deeper pivot: couldn't land a shell on the intermediate " + interIp + ".</color>")
+                end if
             end if
-        end if
-        if ish != null then
-            vsh = pivotThroughHeld(pubIp, targetIp)
-            if vsh != null then return vsh
-        end if
-    end for
+            if ish != null then
+                if verdictShell == null then
+                    verdictShell = ish
+                    verdictIp = interIp
+                end if
+                vsh = pivotThroughHeld(pubIp, targetIp)
+                if vsh != null then return vsh
+            end if
+        end for
+    end if
+    // v2.69 RECON verdict: one hop couldn't reach the target - map the intermediate's own
+    // network from inside and say honestly whether a DEEPER route exists or it's a wall.
+    if verdictShell != null then
+        print("  <color=#888888>[pivot] mapping " + verdictIp + "'s own network to see if " + targetIp + " is reachable deeper (recon only) ...</color>")
+        verdict = insideMapProbe(verdictShell, verdictIp, targetIp)
+        if verdict != "" then print("  <color=#FFAA00>  deeper pivot verdict: " + verdict + "</color>")
+    end if
     return null
 end function
 
