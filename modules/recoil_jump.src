@@ -713,9 +713,10 @@ mapVerdict = function(lanStr, interIp, targetIp)
     return "WALL: " + interIp + "'s LAN is flat (only " + interSub + ".x devices, no gateway toward " + targetSub + ".x) - " + targetIp + " is NOT reachable from this foothold."
 end function
 
-// Run the inside-map on a shell we hold on the intermediate; returns the verdict string
-// (or "" if the probe couldn't run). RECON ONLY.
-insideMapProbe = function(interShell, interIp, targetIp)
+// Run the inside-map on a shell we hold on the intermediate; returns the RAW device
+// list (newline-joined IPs, "" if the probe couldn't run). RECON ONLY - runs a tiny
+// native get_router()/devices_lan_ip script ON the intermediate, no overflow.
+insideMapRead = function(interShell)
     if interShell == null then return ""
     comp = interShell.host_computer
     if comp == null then return ""
@@ -736,7 +737,82 @@ insideMapProbe = function(interShell, interIp, targetIp)
     bb = comp.File(wdir + "/rc_map")
     if bb != null then bb.delete
     if typeof(lan) != "string" then lan = ""
-    return mapVerdict(lan, interIp, targetIp)
+    return lan
+end function
+
+// Verdict-string wrapper (RECON ONLY), used for honest reporting.
+insideMapProbe = function(interShell, interIp, targetIp)
+    return mapVerdict(insideMapRead(interShell), interIp, targetIp)
+end function
+
+// PURE: of the inside device list, the first box that sits ON the target's subnet
+// (the gateway/dual-homed box to pivot through next), excluding the intermediate
+// itself. "" when there is no box on the target's subnet. Unit-testable.
+mapNextHop = function(lanStr, interIp, targetIp)
+    targetSub = subnetOf(targetIp)
+    if lanStr == null or lanStr == "" then return ""
+    for line in lanStr.split(char(10))
+        t = line.trim
+        if t != "" and t != interIp and t != targetIp and subnetOf(t) == targetSub then return t
+    end for
+    return ""
+end function
+
+// v2.70 RECURSIVE N-HOP PIVOT CHAIN. Given a SHELL already held on a first intermediate,
+// walk the chain toward the target: at each hop anchor metaxploit, try the target from
+// that vantage; if it doesn't answer, map the current box's own LAN (recon) for a box on
+// the target's subnet (the next gateway), land a shell on THAT from the current inside
+// vantage, and recurse one level deeper. ACCESS/pivot/read only - reuses attachMetax +
+// getVictimShellInside + the inside-map recon; no new exploit code. GUARDS: a visited-set
+// (never re-anchor on a box already in the chain = no cycles), a hard depth cap, and a
+// dead-gateway stop (a gateway we can't shell -> report honestly, don't loop). Returns a
+// SHELL on the target or null (with a loud [pivot] trace at every hop).
+PIVOT_DEPTH_CAP = 4
+pivotChain = function(pubIp, startShell, startIp, targetIp)
+    if startShell == null or targetIp == "" then return null
+    visited = {}
+    visited[startIp] = 1
+    curShell = startShell
+    curIp = startIp
+    hop = 0
+    while hop < PIVOT_DEPTH_CAP
+        print("  <color=#888888>[pivot] hop " + hop + ": anchoring on " + curIp + " to reach " + targetIp + " from inside ...</color>")
+        meta = attachMetax(curShell)
+        if meta == null then
+            print("  <color=#FFAA00>  [pivot] hop " + hop + ": couldn't anchor metaxploit on " + curIp + " - stopping the chain.</color>")
+            return null
+        end if
+        globals.lastMetaInside = meta
+        // try the target directly from this vantage
+        vsh = getVictimShellInside(meta, targetIp)
+        if vsh != null then
+            print("  <color=#55FF55>  [pivot] reached the target " + targetIp + " after " + (hop + 1) + " hop(s) - chain complete!</color>")
+            return vsh
+        end if
+        // not reachable here - map this box's own LAN for the next gateway toward the target
+        lan = insideMapRead(curShell)
+        gw = mapNextHop(lan, curIp, targetIp)
+        if gw == "" then
+            print("  <color=#FFAA00>  [pivot] hop " + hop + ": " + mapVerdict(lan, curIp, targetIp) + "</color>")
+            return null
+        end if
+        if visited.hasIndex(gw) then
+            print("  <color=#FFAA00>  [pivot] hop " + hop + ": next gateway " + gw + " is already in the chain - cycle, stopping.</color>")
+            return null
+        end if
+        print("  <color=#55FFFF>  [pivot] hop " + hop + ": gateway toward " + targetIp + " is " + gw + " - landing a shell on it from inside ...</color>")
+        gwShell = getVictimShellInside(meta, gw)
+        if gwShell == null then
+            print("  <color=#FFAA00>  [pivot] hop " + hop + ": found the gateway " + gw + " but it exposes no shell to us from here - can't go deeper. " + targetIp + " is reachable in principle but " + gw + " is a wall to our levers.</color>")
+            return null
+        end if
+        visited[gw] = 1
+        curShell = gwShell
+        curIp = gw
+        hop = hop + 1
+    end while
+    print("  <color=#FFAA00>  [pivot] hit the " + PIVOT_DEPTH_CAP + "-hop depth cap without reaching " + targetIp + " - stopping (chain too deep).</color>")
+    return null
 end function
 
 // Orchestrate the deep pivot: foothold shell -> metaxploit inside -> victim shell.
