@@ -45,6 +45,78 @@ privRank = function(p)
     return 0
 end function
 
+// ---------- route-wide (per-hop) clean: held-hop stack ----------------
+// walk / the pivot engine land a SHELL on each box along a bounce path. We keep
+// those handles in globals.hopStack so `clean -a` can wipe /var/system.log on
+// every one (routers + footholds), not just the final victim. Each entry is a
+// normal access map {kind:"shell", val:shell, ip, pub} so cleanMachine/accFile
+// take it unchanged. Scoped by pub so a stale older route is skipped at clean
+// time, not cleaned by accident. hopPush dedupes by ip (keeps the newest shell).
+hopReset = function()
+    globals.hopStack = []
+end function
+
+hopPush = function(shell, ip, pub)
+    if shell == null then return
+    if ip == null or ip == "" or ip == "?" then return
+    if pub == null then pub = ""
+    for h in globals.hopStack
+        if h isa map and h.hasIndex("ip") and h.ip == ip then
+            h.val = shell          // refresh to the newest handle for this box
+            h.pub = pub
+            return
+        end if
+    end for
+    globals.hopStack.push({"kind": "shell", "val": shell, "ip": ip, "pub": pub})
+end function
+
+// ---------- vault hygiene: shred ReCoil's own vault off the home box --
+// recoil_routes.txt + recoil_intel.txt hold target IPs and recovered logins in
+// PLAINTEXT on whatever box ReCoil runs on. On a staging/jump server that's the
+// whole op on disk, so on any box that isn't HOME_BOX we overwrite+delete them
+// on exit. Fails SAFE: if we can't read the box identity, we treat it as home
+// and DON'T shred (never risk wiping the real home vault).
+recoilIsHome = function()
+    if HOME_BOX == "" then return true          // always-home mode = old behaviour
+    me = ""
+    nm = ""
+    if comp != null then
+        me = comp.local_ip
+        if me == null then me = ""
+        nm = comp.get_name
+        if nm == null then nm = ""
+    end if
+    if me == "" and nm == "" then return true   // can't tell who we are -> fail safe (persist)
+    if HOME_BOX == me then return true
+    if HOME_BOX == nm then return true
+    return false
+end function
+
+// Overwrite a vault file's contents then delete it. These are TEXT files we
+// write ourselves, so set_content("") empties them; if the file is write-
+// protected against delete it is left emptied (no plaintext remains). Returns
+// "absent" | "shredded" (gone) | "emptied" (content wiped, file remained).
+shredFile = function(path)
+    if comp == null then return "absent"
+    f = comp.File(path)
+    if f == null then return "absent"
+    f.set_content("")      // wipe the plaintext first (so even an undeletable file leaks nothing)
+    f.delete
+    if comp.File(path) == null then return "shredded"
+    return "emptied"
+end function
+
+shredVaultIfAway = function()
+    if recoilIsHome() then return                // home box (or always-home mode): persist, never shred
+    print("<color=#FFAA00>[vault] this isn't the home box - shredding ReCoil's vault so no target IPs / logins are left on this machine ...</color>")
+    r1 = shredFile(ROUTES_PATH)
+    r2 = shredFile(INTEL_PATH)
+    print("  <color=#888888>recoil_routes.txt: " + r1 + "    recoil_intel.txt: " + r2 + "</color>")
+    if r1 == "emptied" or r2 == "emptied" then
+        print("  <color=#888888>(a file was protected against delete - its contents were overwritten/emptied, so nothing readable remains).</color>")
+    end if
+end function
+
 // ---------- route / status header (5hell / Hex "where are we" line) --
 // Pure DISPLAY of the access ReCoil already holds - no exploitation. Shows,
 // above every prompt: the current route (public IP -> the machine we hold),

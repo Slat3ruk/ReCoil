@@ -796,6 +796,7 @@ pivotChain = function(pubIp, startShell, startIp, targetIp)
     visited[startIp] = 1
     curShell = startShell
     curIp = startIp
+    hopPush(startShell, startIp, pubIp)   // retain the foothold handle for route-wide clean
     hop = 0
     while hop < PIVOT_DEPTH_CAP
         print("  <color=#888888>[pivot] hop " + hop + ": anchoring on " + curIp + " to reach " + targetIp + " from inside ...</color>")
@@ -809,6 +810,7 @@ pivotChain = function(pubIp, startShell, startIp, targetIp)
         vsh = getVictimShellInside(meta, targetIp)
         if vsh != null then
             print("  <color=#55FF55>  [pivot] reached the target " + targetIp + " after " + (hop + 1) + " hop(s) - chain complete!</color>")
+            hopPush(vsh, targetIp, pubIp)   // retain the victim handle too
             return vsh
         end if
         // not reachable here - map this box's own LAN for the next gateway toward the target
@@ -829,6 +831,7 @@ pivotChain = function(pubIp, startShell, startIp, targetIp)
             return null
         end if
         visited[gw] = 1
+        hopPush(gwShell, gw, pubIp)   // retain each intermediate gateway handle for route-wide clean
         curShell = gwShell
         curIp = gw
         hop = hop + 1
@@ -852,6 +855,7 @@ deepPivotShell = function(pubIp, localIp)
     fhc = footShell.host_computer
     fip = "?"
     if fhc != null then fip = fhc.local_ip
+    hopPush(footShell, fip, pubIp)   // retain the foothold handle for route-wide clean
     print("  <color=#55FF55>  deep pivot: shell on the foothold " + fip + ".</color>")
     metaInside = attachMetax(footShell)
     if metaInside == null then
@@ -870,6 +874,7 @@ deepPivotShell = function(pubIp, localIp)
         return null
     end if
     print("  <color=#55FF55>  deep pivot: landed a SHELL on the victim " + localIp + " from inside!</color>")
+    hopPush(vsh, localIp, pubIp)   // retain the victim handle for route-wide clean
     return vsh
 end function
 

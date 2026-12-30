@@ -197,6 +197,7 @@ walkRoute = function(pubIp, hops)
     end if
     target = hops[hops.len - 1]
     print("<color=#55FFFF>ReCoil walk</color>  " + pubIp + " => " + hops.join(" -> ") + "   (destination " + target + ", then term)")
+    hopReset   // fresh hop stack for this route so 'clean -a' wipes exactly these hops
     // --- stand on the first box behind the public IP (existing ladder) ---
     print("<color=#888888>[walk] landing a shell on the first hop " + hops[0] + " ...</color>")
     curShell = landVictimShell(pubIp, hops[0])
@@ -205,6 +206,7 @@ walkRoute = function(pubIp, hops)
         return false
     end if
     curIp = hops[0]
+    hopPush(curShell, curIp, pubIp)   // retain the foothold handle for route-wide clean
     print("<color=#55FF55>[walk] shell on " + curIp + ".</color>")
     visited = {}
     visited[curIp] = 1
@@ -248,6 +250,7 @@ walkRoute = function(pubIp, hops)
         end if
         print("<color=#55FF55>[walk] hop " + i + ": shell on " + nextIp + ".</color>")
         visited[nextIp] = 1
+        hopPush(nsh, nextIp, pubIp)   // retain each hop handle (incl. destination) for route-wide clean
         curShell = nsh
         curIp = nextIp
         i = i + 1
