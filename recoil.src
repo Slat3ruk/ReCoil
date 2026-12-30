@@ -53,7 +53,7 @@
 //
 // =====================================================================
 
-RECOIL_VERSION = "2.73"
+RECOIL_VERSION = "2.74"
 
 // ---------- command-line arguments (handled BEFORE loading libs) ----------
 arg0 = ""
@@ -71,6 +71,7 @@ if arg0 == "-h" or arg0 == "--help" or arg0 == "-help" or arg0 == "help" then
     print("                                 read /etc/passwd, decipher, show a window.")
     print("  exploit <ip> [localIp]         Land a shell and report what you got.")
     print("  clean [pubIp] [localIp]        Show + wipe /var/system.log on target.")
+    print("  clean -a  (all / route)        Wipe the log on EVERY held hop (victim + routers).")
     print("  root <pubIp> <localIp>         Escalate to root via root's own SSH.")
     print("  jump <pubIp> <localIp> [user]  Escalate to root ON the victim (local libs).")
     print("  pivot <pubIp> <localIp> [user] Root the victim from a foothold root shell.")
@@ -156,6 +157,11 @@ ARG_BUDGET = 16      // cap on overflows the optArg route-in probe may fire
 SETPASS_DEFAULT = "Recoil2026" // hardcoded alphanumeric password the reset injects (<=15 chars); overridable
 SETPASS_BUDGET = 14  // cap on overflows the password-reset lever may fire
 ALNUM = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789" // literal charset for alphanumeric checks (indexOf is literal, not regex)
+hopStack = []        // boxes we hold a SHELL on along the current multi-hop route - one entry
+                     // {kind:"shell", val:shell, ip, pub} per hop, pushed by walk/pivot as each
+                     // hop lands. `clean -a` loops this (+ the current victim handle) so routers
+                     // and footholds on the bounce path get their /var/system.log wiped too, not
+                     // just the final victim. Scoped by pub so a stale older route isn't cleaned.
 
 // ---------- route database (persisted on OUR machine) ----------------
 // Burt wants ReCoil to REMEMBER routes between runs so a machine can be
@@ -165,6 +171,25 @@ ALNUM = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789" // lite
 // credential mission needs, PLUS mission-email fields so this same store
 // becomes the backbone for mission automation later (creds type only for now).
 ROUTES_PATH = home_dir + "/recoil_routes.txt"
+
+// ---------- HOME-BOX / vault hygiene config (set at COMPILE time) ----
+// ReCoil's vault files (recoil_routes.txt + recoil_intel.txt) store target
+// public/local IPs AND recovered logins in PLAINTEXT on whatever box ReCoil
+// runs on. On your home machine that's fine; on a shared staging/jump server
+// it's your whole operation sitting on someone else's disk. So on any box that
+// is NOT your home machine ReCoil SHREDS the vault on exit (overwrite then
+// delete) - nothing readable is left behind. On your HOME box it persists as
+// it always has.
+//
+// >>> SET HOME_BOX to your home machine's LOCAL IP (what
+//     get_shell.host_computer.local_ip prints there, e.g. "192.168.0.5") or
+//     its hostname. Leave it "" to treat the current box as home and ALWAYS
+//     persist (the old behaviour). The .src never ships to the game - VSC /
+//     Greybel compiles it to a binary in /bin, so this plaintext value is not
+//     recoverable by anyone who breaches a box it runs on. Change it here and
+//     recompile. If ReCoil can't read the box's identity at all, it fails SAFE
+//     and does NOT shred (protecting the home vault over cleaning a staging one).
+HOME_BOX = ""
 // fields, in file order (10): pub, local, via, loginsEnc, logState, type,
 //   mailId, client, wantUser, answered
 //   logState: needs_clean | cleaned | empty | unreadable | unknown
@@ -207,6 +232,7 @@ while true
     cmd = tok[0].lower
 
     if cmd == "exit" or cmd == "quit" then
+        shredVaultIfAway   // off-home only; the home vault is never touched
         print("bye.")
         break
     else if cmd == "help" or cmd == "?" then
@@ -220,6 +246,9 @@ while true
         print("  exploit <ip> [localIp]        land a shell and report")
         print("  clean [pubIp] [localIp]       show + wipe /var/system.log on the")
         print("                                target (no args = last target)")
+        print("  clean -a  (all / route)       wipe the log on EVERY box ReCoil still holds on")
+        print("                                this route - the victim AND the routers/footholds")
+        print("                                it bounced through (clean -h for detail)")
         print("  root <pubIp> <localIp>        escalate to root via root's own SSH")
         print("                                (needs creds first; probe - reports each step)")
         print("  pivot <pubIp> <localIp> [user]  root the VICTIM from a foothold root")
@@ -378,6 +407,18 @@ while true
     else if cmd == "clean" then
         if tok.len < 2 then
             doClean("", "")
+        else if tok[1].lower == "-a" or tok[1].lower == "all" or tok[1].lower == "route" or tok[1].lower == "-r" then
+            cleanRoute
+        else if tok[1].lower == "-h" or tok[1].lower == "--help" or tok[1].lower == "help" then
+            print("clean - wipe /var/system.log so a target doesn't see you were there.")
+            print("  clean                       the box ReCoil is holding now (last target)")
+            print("  clean <pubIp> <localIp>     a specific box (re-gains access if needed)")
+            print("  clean #N                    a saved route by number ('routes')")
+            print("  clean -a   (also: all / route)  EVERY box ReCoil still holds on this route -")
+            print("                              the victim AND the routers/footholds it bounced")
+            print("                              through - so the whole path is clean. Reuses the")
+            print("                              same cleaner on each held hop; reports which were")
+            print("                              cleaned and which it no longer holds a handle on.")
         else
             ridx = asRouteIndex(tok[1])
             if ridx > 0 then
