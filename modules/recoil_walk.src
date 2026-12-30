@@ -18,6 +18,7 @@
 //   walk -h                                    this help.
 
 WALK_CAP = 8   // max hops a route may contain (matches the engine's depth spirit)
+PEER_BUDGET = 3 // max sibling boxes to root on the destination's LAN for a peer-probe
 
 // PURE: turn a list of raw strings into a clean hop list. Trims each, drops
 // blank lines and lines whose first non-space char is '#', keeps only valid
@@ -115,6 +116,66 @@ insideTargetPorts = function(interShell, targetIp)
     return out
 end function
 
+// PEER-PROBE (final hop only, ACCESS/RECON only - no file grab, no exfil). In Grey Hack
+// a box can expose a service to its LAN PEERS that the router doesn't forward outward, so
+// when the destination shows no door from its gateway, root a SIBLING on the target's own
+// LAN and probe the target from THAT peer vantage before declaring a wall. Pure reuse:
+// insideMapRead (recon device list) + getVictimShellInside (shell on a sibling, then the
+// target from the sibling) + attachMetax + insideTargetPorts. Returns a shell on the
+// target or null. Marks siblings visited; honest trace for every peer tried.
+//   gwShell/gwMeta = shell + anchored metaxploit on the target's DIRECT gateway
+peerProbeTarget = function(pubIp, gwShell, gwMeta, target, visited)
+    lan = insideMapRead(gwShell)
+    tsub = subnetOf(target)
+    sibs = []
+    seen = {}
+    if lan != null and lan != "" then
+        for line in lan.split(char(10))
+            ip = line.trim
+            if ip == "" or ip == target then continue
+            if visited.hasIndex(ip) or seen.hasIndex(ip) then continue
+            if subnetOf(ip) != tsub then continue
+            seen[ip] = 1
+            sibs.push(ip)
+        end for
+    end if
+    if sibs.len == 0 then
+        print("<color=#FFAA00>[walk] peer-probe: no sibling boxes on " + target + "'s LAN (" + tsub + ".x) to try from.</color>")
+        return null
+    end if
+    print("<color=#55FFFF>[walk] peer-probe: " + target + " shows no door from its gateway - trying up to " + PEER_BUDGET + " sibling(s) on its LAN: " + sibs.join(", ") + "</color>")
+    tried = 0
+    for sib in sibs
+        if tried >= PEER_BUDGET then break
+        tried = tried + 1
+        print("<color=#888888>[walk] peer " + tried + ": rooting sibling " + sib + " to look at " + target + " from inside its LAN ...</color>")
+        sibPorts = insideTargetPorts(gwShell, sib)
+        sibShell = getVictimShellInside(gwMeta, sib, sibPorts)
+        if sibShell == null then
+            print("<color=#FFAA00>[walk] peer " + tried + ": couldn't land a shell on sibling " + sib + " - next.</color>")
+            continue
+        end if
+        visited[sib] = 1
+        print("<color=#55FF55>[walk] peer " + tried + ": shell on sibling " + sib + " - probing " + target + " as a LAN peer ...</color>")
+        peerMeta = attachMetax(sibShell)
+        if peerMeta == null then
+            print("<color=#FFAA00>[walk] peer " + tried + ": couldn't anchor metaxploit on " + sib + " - next.</color>")
+            continue
+        end if
+        globals.lastMetaInside = peerMeta
+        tgtPorts = insideTargetPorts(sibShell, target)
+        if tgtPorts.len > 0 then print("<color=#888888>[walk] peer " + tried + ": " + target + " exposes port(s) " + tgtPorts.join(", ") + " to peer " + sib + " - probing those.</color>")
+        tsh = getVictimShellInside(peerMeta, target, tgtPorts)
+        if tsh != null then
+            print("<color=#55FF55>[walk] peer-probe: reached " + target + " from sibling " + sib + "!</color>")
+            return tsh
+        end if
+        print("<color=#FFAA00>[walk] peer " + tried + ": " + target + " gave up no shell to peer " + sib + " either - next.</color>")
+    end for
+    print("<color=#FFAA00>[walk] peer-probe: tried " + tried + " peer(s) on " + target + "'s LAN, still no door - this is a genuine wall (answers ping, offers no service to us).</color>")
+    return null
+end function
+
 // Drive the EXISTING pivot primitives along an explicit, operator-given route.
 //   pubIp  = public front of the route
 //   hops   = ordered internal hops; the LAST entry is the destination/target
@@ -172,6 +233,13 @@ walkRoute = function(pubIp, hops)
             print("<color=#888888>[walk] hop " + i + ": no forwarded ports to " + nextIp + " seen from " + curIp + " - trying the standard service ports.</color>")
         end if
         nsh = getVictimShellInside(meta, nextIp, realPorts)
+        // FINAL hop only: before calling the destination a wall, root a sibling on its own
+        // LAN and probe it from that peer vantage (a box may expose services to LAN peers
+        // the router won't forward). Intermediate hops don't get this - a dead intermediate
+        // means the route itself is wrong.
+        if nsh == null and i == hops.len - 1 then
+            nsh = peerProbeTarget(pubIp, curShell, meta, nextIp, visited)
+        end if
         if nsh == null then
             extra = ""
             if realPorts.len == 0 then extra = " It exposes NO forwarded port on this gateway, so there's no service to stand on here (a genuine wall, like a ping-only box)."
