@@ -53,7 +53,7 @@
 //
 // =====================================================================
 
-RECOIL_VERSION = "2.72"
+RECOIL_VERSION = "2.73"
 
 // ---------- command-line arguments (handled BEFORE loading libs) ----------
 arg0 = ""
