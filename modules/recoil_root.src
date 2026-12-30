@@ -355,101 +355,81 @@ end function
 // forwards, and try each until one yields a shell to anchor on.
 // Non-recursive: ltpActive stops the inner landVictimShell from re-entering here, and
 // any candidate == targetIp is skipped (we don't try to pivot a box onto itself).
+// v2.70: establish a SHELL on the FIRST intermediate (the box a bounce left us on, or
+// one we land via the full ladder), then hand off to the RECURSIVE pivotChain, which
+// walks gateway-by-gateway toward the target - anchor, try target, map for the next
+// gateway on the target's subnet, shell it from inside, recurse (visited-set + depth cap
+// + dead-gateway stop). This generalises the old one-hop pivot to arbitrary depth.
 landThenPivot = function(pubIp, targetIp)
     if targetIp == "" then return null
     print("  <color=#888888>[pivot] landThenPivot -> " + targetIp + " (anchor held=" + (globals.ltpAnchor != null) + ")</color>")
+    // establish the first intermediate shell
+    firstShell = null
+    firstIp = ""
     // (0) v2.68: a SHELL we ALREADY hold on an intermediate (captured in landVictimShell
-    //     before its tiers ran) - anchor metaxploit on it right now and probe the target
-    //     from inside. This is the common case: a guest bounce lands a shell on the
+    //     before its tiers ran). The common case: a guest bounce lands a shell on the
     //     intermediate, recorded under the target's ip.
     if globals.ltpAnchor != null then
-        a = globals.ltpAnchor
-        print("  <color=#55FFFF>  deeper pivot: anchoring on the intermediate shell @ " + a.ip + " to reach " + targetIp + " from inside ...</color>")
-        mi = attachMetax(a.shell)
-        if mi == null then
-            print("  <color=#FFAA00>  deeper pivot: couldn't anchor metaxploit on " + a.ip + ".</color>")
-        else
-            globals.lastMetaInside = mi
-            vsh = getVictimShellInside(mi, targetIp)
-            if vsh != null then
-                print("  <color=#55FF55>  deeper pivot: landed a SHELL on the target " + targetIp + " via the intermediate " + a.ip + "!</color>")
-                return vsh
-            end if
-            print("  <color=#FFAA00>  deeper pivot: " + targetIp + " didn't answer from the intermediate " + a.ip + ".</color>")
-        end if
+        firstShell = globals.ltpAnchor.shell
+        firstIp = globals.ltpAnchor.ip
+        print("  <color=#55FFFF>  [pivot] first intermediate = the shell we already hold @ " + firstIp + ".</color>")
     end if
-    // build a candidate list of intermediate IPs to LAND a fresh shell on (when we don't
-    // already hold one, e.g. a guest FILE handle), dedup, skip any == target:
-    cands = []
-    seen = {}
-    // (1) a readable handle we hold (computer/shell) can name its own box
-    la = globals.lastAccess
-    if la != null and la isa map then
-        ac = accessComputer(la)
-        if ac != null then
-            lip = ac.local_ip
-            if lip != null and lip != "" and lip != targetIp and not seen.hasIndex(lip) then
-                seen[lip] = 1
-                cands.push(lip)
-            end if
-        end if
-    end if
-    // (2) the LAN boxes the public router forwards to - where a bounce lands (works for
-    //     a FILE handle, which has no local_ip of its own)
-    router = get_router(pubIp)
-    if router != null then
-        ports = used_ports(router)
-        if ports != null and typeof(ports) == "list" then
-            for p in ports
-                lanip = p.get_lan_ip
-                if lanip != null and lanip != "" and lanip != targetIp and not seen.hasIndex(lanip) then
-                    seen[lanip] = 1
-                    cands.push(lanip)
+    // (1) otherwise LAND a shell on an intermediate. Candidate IPs from a readable handle
+    //     we hold AND the public router's forwarded get_lan_ip values (a guest FILE handle
+    //     has no local_ip of its own, so the forwards are what name where a bounce lands).
+    if firstShell == null then
+        cands = []
+        seen = {}
+        la = globals.lastAccess
+        if la != null and la isa map then
+            ac = accessComputer(la)
+            if ac != null then
+                lip = ac.local_ip
+                if lip != null and lip != "" and lip != targetIp and not seen.hasIndex(lip) then
+                    seen[lip] = 1
+                    cands.push(lip)
                 end if
-            end for
+            end if
         end if
-    end if
-    print("  <color=#888888>[pivot] intermediate candidates: " + cands.join(", ") + "</color>")
-    // remember a shell on an intermediate we hold, for the v2.69 inside-map verdict below
-    verdictShell = null
-    verdictIp = ""
-    if globals.ltpAnchor != null then
-        verdictShell = globals.ltpAnchor.shell
-        verdictIp = globals.ltpAnchor.ip
-    end if
-    if cands.len > 0 then
+        router = get_router(pubIp)
+        if router != null then
+            ports = used_ports(router)
+            if ports != null and typeof(ports) == "list" then
+                for p in ports
+                    lanip = p.get_lan_ip
+                    if lanip != null and lanip != "" and lanip != targetIp and not seen.hasIndex(lanip) then
+                        seen[lanip] = 1
+                        cands.push(lanip)
+                    end if
+                end for
+            end if
+        end if
+        print("  <color=#888888>[pivot] intermediate candidates: " + cands.join(", ") + "</color>")
         for interIp in cands
-            ish = null
             if lastShell != null and shellLocalIp(lastShell) == interIp then
-                ish = lastShell
-                print("  <color=#888888>[pivot] already hold a shell on " + interIp + " - anchoring on it.</color>")
-            else
-                print("  <color=#55FFFF>  deeper pivot: no shell to anchor on yet - landing one on the intermediate " + interIp + " first (to reach " + targetIp + ") ...</color>")
-                globals.ltpActive = true
-                ish = landVictimShell(pubIp, interIp)
-                globals.ltpActive = false
-                if ish == null then
-                    print("  <color=#FFAA00>  deeper pivot: couldn't land a shell on the intermediate " + interIp + ".</color>")
-                end if
+                firstShell = lastShell
+                firstIp = interIp
+                print("  <color=#888888>[pivot] already hold a shell on " + interIp + " - using it as the first intermediate.</color>")
+                break
             end if
+            print("  <color=#55FFFF>  [pivot] landing a shell on the intermediate " + interIp + " first (to reach " + targetIp + ") ...</color>")
+            globals.ltpActive = true
+            ish = landVictimShell(pubIp, interIp)
+            globals.ltpActive = false
             if ish != null then
-                if verdictShell == null then
-                    verdictShell = ish
-                    verdictIp = interIp
-                end if
-                vsh = pivotThroughHeld(pubIp, targetIp)
-                if vsh != null then return vsh
+                firstShell = ish
+                firstIp = interIp
+                break
             end if
+            print("  <color=#FFAA00>  [pivot] couldn't land a shell on the intermediate " + interIp + ".</color>")
         end for
     end if
-    // v2.69 RECON verdict: one hop couldn't reach the target - map the intermediate's own
-    // network from inside and say honestly whether a DEEPER route exists or it's a wall.
-    if verdictShell != null then
-        print("  <color=#888888>[pivot] mapping " + verdictIp + "'s own network to see if " + targetIp + " is reachable deeper (recon only) ...</color>")
-        verdict = insideMapProbe(verdictShell, verdictIp, targetIp)
-        if verdict != "" then print("  <color=#FFAA00>  deeper pivot verdict: " + verdict + "</color>")
+    if firstShell == null then
+        print("  <color=#FFAA00>  [pivot] couldn't establish a shell on any intermediate - can't pivot toward " + targetIp + ".</color>")
+        return null
     end if
-    return null
+    // hand off to the recursive chain (anchor -> try target -> map next gateway -> recurse)
+    return pivotChain(pubIp, firstShell, firstIp, targetIp)
 end function
 
 doRoot = function(pubIp, localIp)
