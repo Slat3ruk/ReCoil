@@ -53,7 +53,7 @@
 //
 // =====================================================================
 
-RECOIL_VERSION = "2.70"
+RECOIL_VERSION = "2.71"
 
 // ---------- command-line arguments (handled BEFORE loading libs) ----------
 arg0 = ""
@@ -78,6 +78,8 @@ if arg0 == "-h" or arg0 == "--help" or arg0 == "-help" or arg0 == "help" then
     print("  nuke <pubIp> <localIp>         Corrupt mission: /boot -> clean -> reboot.")
     print("  term                           Hand yourself an interactive terminal on")
     print("                                 the victim shell ReCoil holds (drops you in).")
+    print("  walk <pubIp> <hop1>..<target>  Walk a route YOU traced (e.g. scanlan's ping")
+    print("                                 route) to the destination, then term. walk -f <file>.")
     print("  ls [path]   cd [path]   pwd    Browse the held target's filesystem.")
     print("  cat <path>                     Read a file's content (any handle; also read/view).")
     print("  browse [path]                  Interactive file browser window (also tree).")
@@ -189,6 +191,7 @@ import_code("modules/recoil_resume.src")
 import_code("modules/recoil_exploitdb.src")
 import_code("modules/recoil_survey.src")
 import_code("modules/recoil_ded.src")
+import_code("modules/recoil_walk.src")
 
 
 // ---------- command loop ---------------------------------------------
@@ -233,6 +236,9 @@ while true
         print("                                and logs in (capture is unreliable this build)")
         print("  term / terminal / shell      hand yourself an interactive terminal on")
         print("                                the victim shell ReCoil holds (ReCoil exits into it)")
+        print("  walk <pubIp> <hop1>..<target>  follow a route YOU traced (scanlan's ping route)")
+        print("                                hop-by-hop to the destination, then term there; or")
+        print("                                walk -f <routeFile> (one hop/line; first line = pubIp)")
         print("  ls [path] / cd [path] / pwd  browse the held target's filesystem")
         print("  cat <path>                   read a file's content to screen (any handle; also read/view)")
         print("  browse [path]                interactive file-browser window - navigate + View/Cat (also tree)")
@@ -564,6 +570,18 @@ while true
         end if
     else if cmd == "term" or cmd == "terminal" or cmd == "shell" or cmd == "handoff" then
         doHandoff
+    else if cmd == "walk" then
+        if tok.len >= 2 and (tok[1].lower == "-h" or tok[1].lower == "--help") then
+            print("walk - drive the pivot engine along a route YOU supply, then term on the destination.")
+            print("  walk <pubIp> <hop1> ... <target>   hops in order, target last")
+            print("  walk -f <routeFile>                one hop per line on your PC (first line = pubIp;")
+            print("                                     blank / # lines ignored)")
+            print("  Lands on the first hop, steps box-by-box from inside using the route you give")
+            print("  (no gateway guessing), and hands you a terminal on the destination. Access +")
+            print("  handoff only - no new exploit code, reuses creds/jump/root/term internals.")
+        else
+            doWalk(line, tok)
+        end if
     else if cmd == "ls" or cmd == "dir" then
         p = ""
         if tok.len >= 2 then p = line[line.indexOf(" ") + 1:].trim

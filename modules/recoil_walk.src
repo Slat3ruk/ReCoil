@@ -1,0 +1,172 @@
+
+// ---------- operator-supplied route walk (ACCESS + handoff only) -----
+// `walk` is pure WIRING over the pivot engine ReCoil already ships (v2.70):
+// instead of letting the tool GUESS the internal gateways (mapNextHop), the
+// operator hands ReCoil the exact hop list they already traced by hand (e.g.
+// with scanlan.exe's ping route) and ReCoil drives the SAME primitives -
+// landVictimShell to stand on the first box, then attachMetax + getVictimShell-
+// Inside to step box-by-box along the given route - and, on a shell at the
+// destination, calls the SAME doHandoff/term. It adds NO new exploit, overflow,
+// escalation or file-transfer code; it only supplies a route to code that
+// already walks, and then hands the human the keyboard. A box that won't give
+// up a shell to our existing levers stops the walk honestly (no looping).
+//
+//   walk <pubIp> <hop1> <hop2> ... <target>   hops typed in order (target last)
+//   walk -f <routeFile>                        one hop per line from a LOCAL file
+//                                              on your home PC (blank / # lines
+//                                              ignored); first line = pubIp.
+//   walk -h                                    this help.
+
+WALK_CAP = 8   // max hops a route may contain (matches the engine's depth spirit)
+
+// PURE: turn a list of raw strings into a clean hop list. Trims each, drops
+// blank lines and lines whose first non-space char is '#', keeps only valid
+// IPs, and reports the ones it skipped. Unit-testable (no I/O).
+//   returns {hops: [ip,...], skipped: [raw,...]}
+parseWalkHops = function(raw)
+    hops = []
+    skipped = []
+    if raw == null or not (raw isa list) then return {"hops": hops, "skipped": skipped}
+    for item in raw
+        s = ("" + item).trim
+        if s == "" then continue
+        if s[0] == "#" then continue
+        if is_valid_ip(s) == 1 then
+            hops.push(s)
+        else
+            skipped.push(s)
+        end if
+    end for
+    return {"hops": hops, "skipped": skipped}
+end function
+
+// Read a LOCAL route file from the player's own PC and parse it. The FIRST hop
+// in the file is the public IP; the rest are the internal hops ending at the
+// target. Returns the same {hops, skipped} shape, or null if the file can't be
+// read. READ-ONLY on our own machine (File().get_content).
+readWalkFile = function(path)
+    comp = get_shell.host_computer
+    if comp == null then return null
+    f = comp.File(path)
+    if f == null then
+        print("<color=#FF5555>walk: no such file on your PC: " + path + "</color>")
+        return null
+    end if
+    if f.is_folder then
+        print("<color=#FF5555>walk: " + path + " is a folder, not a route file.</color>")
+        return null
+    end if
+    content = f.get_content
+    if content == null or typeof(content) != "string" then
+        print("<color=#FF5555>walk: couldn't read " + path + " (no readable content).</color>")
+        return null
+    end if
+    return parseWalkHops(content.split(char(10)))
+end function
+
+// Drive the EXISTING pivot primitives along an explicit, operator-given route.
+//   pubIp  = public front of the route
+//   hops   = ordered internal hops; the LAST entry is the destination/target
+// Lands a shell on hop[0] with landVictimShell (the full existing ladder), then
+// for each later hop anchors metaxploit on the shell we hold (attachMetax) and
+// lands a shell on the next hop from inside (getVictimShellInside) - exactly the
+// steps pivotChain takes, but the next box comes from the operator's list, not
+// from mapNextHop's guess. On a shell at the destination it sets the held-access
+// globals and hands off via doHandoff (term). Reuses the visited-set / cap
+// guards. Returns true if it reached the destination + handed off, else false.
+walkRoute = function(pubIp, hops)
+    if hops == null or hops.len == 0 then
+        print("<color=#FF5555>walk: no hops given.</color>")
+        return false
+    end if
+    if hops.len > WALK_CAP then
+        print("<color=#FFAA00>walk: " + hops.len + " hops exceeds the " + WALK_CAP + "-hop cap - trim the route.</color>")
+        return false
+    end if
+    target = hops[hops.len - 1]
+    print("<color=#55FFFF>ReCoil walk</color>  " + pubIp + " => " + hops.join(" -> ") + "   (destination " + target + ", then term)")
+    // --- stand on the first box behind the public IP (existing ladder) ---
+    print("<color=#888888>[walk] landing a shell on the first hop " + hops[0] + " ...</color>")
+    curShell = landVictimShell(pubIp, hops[0])
+    if curShell == null then
+        print("<color=#FFAA00>[walk] couldn't land a shell on the first hop " + hops[0] + " - the route starts at a box we can't stand on. Nothing further to do.</color>")
+        return false
+    end if
+    curIp = hops[0]
+    print("<color=#55FF55>[walk] shell on " + curIp + ".</color>")
+    visited = {}
+    visited[curIp] = 1
+    // --- step along the rest of the route, box by box, from the inside ---
+    i = 1
+    while i < hops.len
+        nextIp = hops[i]
+        if visited.hasIndex(nextIp) then
+            print("<color=#FFAA00>[walk] hop " + i + ": " + nextIp + " is already in the route (loop) - skipping it.</color>")
+            i = i + 1
+            continue
+        end if
+        print("<color=#888888>[walk] hop " + i + ": anchoring metaxploit on " + curIp + " to reach " + nextIp + " from inside ...</color>")
+        meta = attachMetax(curShell)
+        if meta == null then
+            print("<color=#FFAA00>[walk] hop " + i + ": couldn't anchor metaxploit on " + curIp + " - stopping the walk here.</color>")
+            return false
+        end if
+        globals.lastMetaInside = meta
+        nsh = getVictimShellInside(meta, nextIp)
+        if nsh == null then
+            print("<color=#FFAA00>[walk] hop " + i + ": " + nextIp + " gave up no shell to our levers from " + curIp + " - the route is broken at this box (wrong hop, or it's a genuine wall). Stopping.</color>")
+            return false
+        end if
+        print("<color=#55FF55>[walk] hop " + i + ": shell on " + nextIp + ".</color>")
+        visited[nextIp] = 1
+        curShell = nsh
+        curIp = nextIp
+        i = i + 1
+    end while
+    // --- we hold a shell on the destination: record it + hand off ---
+    globals.lastShell = curShell
+    globals.lastShellIp = target
+    globals.lastAccess = {"kind": "shell", "val": curShell, "ip": target}
+    clearShellless(target)
+    refreshStatus(pubIp, target)
+    print("<color=#55FF55>[walk] reached the destination " + target + " - handing you the terminal.</color>")
+    doHandoff
+    return true
+end function
+
+// Command entry. line = the whole typed line, tok = its space-split tokens.
+doWalk = function(line, tok)
+    if tok.len >= 2 and (tok[1].lower == "-f" or tok[1].lower == "--file") then
+        if tok.len < 3 then
+            print("usage: walk -f <routeFile>   (one hop per line on your PC; first line = pubIp)")
+            return
+        end if
+        path = line[line.indexOf(tok[1]) + tok[1].len:].trim
+        parsed = readWalkFile(path)
+        if parsed == null then return
+        if parsed.skipped.len > 0 then print("<color=#888888>walk: ignored " + parsed.skipped.len + " non-IP line(s) in the route file.</color>")
+        if parsed.hops.len < 2 then
+            print("<color=#FF5555>walk: the route file needs at least a public IP and one hop (got " + parsed.hops.len + ").</color>")
+            return
+        end if
+        pub = parsed.hops[0]
+        rest = parsed.hops[1:]
+        walkRoute(pub, rest)
+        return
+    end if
+    if tok.len < 3 then
+        print("usage: walk <pubIp> <hop1> ... <target>   (or  walk -f <routeFile>)")
+        print("  drives ReCoil's pivot engine along a route YOU traced (e.g. scanlan's")
+        print("  ping route), then hands you a terminal on the destination.")
+        return
+    end if
+    parsed = parseWalkHops(tok[1:])
+    if parsed.skipped.len > 0 then print("<color=#888888>walk: ignored non-IP token(s): " + parsed.skipped.join(", ") + "</color>")
+    if parsed.hops.len < 2 then
+        print("<color=#FF5555>walk: need a public IP and at least one hop. e.g. walk 118.243.255.171 10.0.17.2 10.0.17.1 172.16.10.3</color>")
+        return
+    end if
+    pub = parsed.hops[0]
+    rest = parsed.hops[1:]
+    walkRoute(pub, rest)
+end function
