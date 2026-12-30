@@ -53,7 +53,7 @@
 //
 // =====================================================================
 
-RECOIL_VERSION = "2.63"
+RECOIL_VERSION = "2.64"
 
 // ---------- command-line arguments (handled BEFORE loading libs) ----------
 arg0 = ""
@@ -619,8 +619,12 @@ while true
             print("usage: fetch <pub> <local> <path>   (gain access + download a file to your PC); or fetch <path> on the held target")
         end if
     else if cmd == "get" or cmd == "download" then
-        if tok.len < 2 then
-            print("usage: get <remotePath> [localFolder]")
+        if tok.len >= 4 and is_valid_ip(tok[1]) == 1 and is_valid_ip(tok[2]) == 1 then
+            // get <pub> <local> <path> - same as fetch (gain access + download), so a
+            // path typed after two IPs isn't mistaken for the remote path.
+            doFetch(tok[1], tok[2], tok[3])
+        else if tok.len < 2 then
+            print("usage: get <remotePath> [localFolder]   (held target), or get <pub> <local> <path>")
         else
             lf = ""
             if tok.len >= 3 then lf = tok[2]

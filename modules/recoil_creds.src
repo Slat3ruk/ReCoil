@@ -184,10 +184,17 @@ doCreds = function(pubIp, localIp, wantUser)
         print("  <color=#55FF55>got a privileged file handle (often root) - reading the filesystem through it.</color>")
         print("  <color=#888888>(a file has no local_ip, so this machine can't be IP-verified - see the users check below)</color>")
     else if acc.readable and not verified then
+        // Show the handle's ACTUAL reported local_ip (not the target repeated) for an
+        // honest line - realIp can be stale on a reused handle, so read it live.
         whatIp = realIp
+        ac = accessComputer(acc)
+        if ac != null then
+            lip = ac.local_ip
+            if lip != null and lip != "" then whatIp = lip
+        end if
         if whatIp == "" or whatIp == null then whatIp = "none/unreadable"
-        print("  <color=#FFAA00>got root/read access, but on a machine reporting local_ip '" + whatIp + "', NOT the target " + shownIp + ".</color>")
-        print("  <color=#FFAA00>A bounced priv-esc can land root on the FOOTHOLD, not the victim - so these may be the wrong machine's users.</color>")
+        print("  <color=#FFAA00>got root/read access, but on a machine reporting local_ip '" + whatIp + "', NOT the target " + shownIp + " - this is an intermediate box, not the victim.</color>")
+        print("  <color=#FFAA00>A bounced priv-esc lands on the machine the bounce reached (here the intermediate), not necessarily the deeper victim - so these may be the wrong machine's users.</color>")
     end if
     // getAccess already tried EVERY vuln and entry service for one that can read
     // /etc/passwd. If none could, we hold only a limited login (e.g. guest).
