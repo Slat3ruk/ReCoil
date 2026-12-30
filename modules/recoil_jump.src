@@ -656,6 +656,89 @@ pivotThroughHeld = function(pubIp, targetIp)
     return null
 end function
 
+// v2.69 INSIDE-MAP recon (RECON ONLY - no overflow, no passwd, no break-in). When a
+// one-hop pivot can't reach the target, map the anchored intermediate's OWN network
+// from its inside vantage to give an honest verdict: is there a route DEEPER toward the
+// target's subnet, or is this a genuine wall? Pure recon = get_router()/devices_lan_ip
+// from a tiny script run ON the intermediate (native intrinsics, no metaxploit needed).
+// Reuses the attachMetax touch/set_content/build/launch + get_custom_object readback.
+buildMapPayload = function()
+    P = []
+    P.push("m = get_router()")
+    P.push("s = """"")
+    P.push("if m != null then")
+    P.push("    devs = m.devices_lan_ip")
+    P.push("    if devs isa list then")
+    P.push("        for d in devs")
+    P.push("            s = s + d + char(10)")
+    P.push("        end for")
+    P.push("    end if")
+    P.push("end if")
+    P.push("get_custom_object.lanmap = s")
+    return P.join(char(10))
+end function
+
+// Classify the inside device list into a plain verdict. PURE (unit-testable): no I/O.
+// lanStr = newline-joined device IPs seen from the intermediate's own LAN.
+mapVerdict = function(lanStr, interIp, targetIp)
+    targetSub = subnetOf(targetIp)
+    interSub = subnetOf(interIp)
+    ips = []
+    if lanStr != null and lanStr != "" then
+        for line in lanStr.split(char(10))
+            t = line.trim
+            if t != "" and t != interIp then ips.push(t)
+        end for
+    end if
+    onTarget = ""
+    others = {}
+    for ip in ips
+        sub = subnetOf(ip)
+        if sub == targetSub then
+            if onTarget == "" then onTarget = ip
+        else if sub != interSub then
+            if not others.hasIndex(sub) then others[sub] = ip
+        end if
+    end for
+    if onTarget != "" then
+        return "DEEPER HOP REACHABLE: a box on the target's subnet (" + targetSub + ".x) is in " + interIp + "'s network at " + onTarget + " - root it + re-anchor + net_use " + targetIp + " from there. N-hop chaining could reach the target."
+    end if
+    ok = []
+    for k in others.indexes
+        ok.push(others[k] + " (" + k + ".x)")
+    end for
+    if ok.len > 0 then
+        return "FURTHER THAN ONE HOP: " + interIp + " bridges to other subnets (" + ok.join(", ") + ") but none on the target's subnet (" + targetSub + ".x) - " + targetIp + " is deeper still; only recursive N-hop mapping through those gateways could reach it."
+    end if
+    return "WALL: " + interIp + "'s LAN is flat (only " + interSub + ".x devices, no gateway toward " + targetSub + ".x) - " + targetIp + " is NOT reachable from this foothold."
+end function
+
+// Run the inside-map on a shell we hold on the intermediate; returns the verdict string
+// (or "" if the probe couldn't run). RECON ONLY.
+insideMapProbe = function(interShell, interIp, targetIp)
+    if interShell == null then return ""
+    comp = interShell.host_computer
+    if comp == null then return ""
+    wdir = "/home/guest"
+    comp.touch(wdir, "rc_map.src")
+    f = comp.File(wdir + "/rc_map.src")
+    if f == null then return ""
+    f.set_content(buildMapPayload)
+    if get_custom_object.hasIndex("lanmap") then get_custom_object.remove("lanmap")
+    interShell.build(wdir + "/rc_map.src", wdir)
+    interShell.launch(wdir + "/rc_map")
+    wait(1)
+    lan = ""
+    if get_custom_object.hasIndex("lanmap") then lan = get_custom_object.lanmap
+    // tidy the recon script + its binary (leave nothing behind)
+    bf = comp.File(wdir + "/rc_map.src")
+    if bf != null then bf.delete
+    bb = comp.File(wdir + "/rc_map")
+    if bb != null then bb.delete
+    if typeof(lan) != "string" then lan = ""
+    return mapVerdict(lan, interIp, targetIp)
+end function
+
 // Orchestrate the deep pivot: foothold shell -> metaxploit inside -> victim shell.
 // Falls back to pivoting through an intermediate we already hold (pivotThroughHeld).
 deepPivotShell = function(pubIp, localIp)
