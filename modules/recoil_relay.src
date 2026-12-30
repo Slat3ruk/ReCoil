@@ -1,0 +1,316 @@
+
+// ---------- relay / proxy-chain core (STAGE 1 - ACCESS to OWN boxes + cleanup) -----
+// Burt's "Kraken"-style end-game: route OUT through a chain of proxies you ALREADY
+// OWN (rooted earlier, saved in the route DB with their root login), work from the
+// box at the end of the chain, then wipe your tracks on the way back. This stage
+// does ONLY that core: re-enter each proxy in order, ssh-chaining box to box, hand
+// you a terminal on the final box, and clean each proxy's /var/system.log in REVERSE
+// order when you come back out.
+//
+// IN-BOUNDARY, reuse-only, NO new exploitation:
+//   * It touches ONLY boxes already in your route DB that carry a saved login (ones
+//     YOU rooted). Re-entry is a credentialed connect_service login (ssh/ftp) with
+//     the SAVED password - the SAME lever root/ded/term already use - NOT cracking or
+//     exploiting a fresh target. If a proxy's saved login no longer works, the relay
+//     stops honestly and names it; it does NOT fall back to exploiting it.
+//   * The clean reuses the existing cleanMachine() over the shells we hold. You hold
+//     ROOT on your own proxies, so the /var write succeeds (unlike a guest transit hop).
+//   * No file exfil, no corruption/nuke, no destruction. term hands the keyboard to you;
+//     anything destructive stays a human step in that terminal.
+//
+//   relay <#a> <#b> ... <#end>     chain out through saved proxies #a -> #b -> ... -> #end
+//   prox  <#a> <#b> ... <#end>     alias
+//   relay                          list which saved routes can be used as proxies
+//   relay -h                       help
+//
+// NOTE (the key in-game unknown): term hands off with shell.start_terminal, which may
+// HALT ReCoil (so control never comes back). If it DOES return control when you close
+// the terminal, the reverse-clean below runs and wipes the chain (incl. your session +
+// the disconnect "connection closed" lines) end-first. If it does NOT return, the relay
+// has still cleaned the chaining footprint it could before handing off; confirm the
+// behaviour in-game and we wire the teardown-clean accordingly in the next refinement.
+
+RELAY_CAP = 8   // max proxies in one chain (same spirit as the walk hop cap)
+
+// PURE: parse the relay command's route-number arguments into a clean, ordered list.
+// Accepts "#3" or "3"; preserves ORDER (the chain order); collects anything that isn't
+// a positive route number as "bad" so the caller can report it. Unit-testable (no I/O).
+//   returns {nums: [int,...], bad: [raw,...]}
+parseRelayArgs = function(toks)
+    nums = []
+    bad = []
+    if toks == null or not (toks isa list) then return {"nums": nums, "bad": bad}
+    for t in toks
+        s = ("" + t).trim
+        if s == "" then continue
+        n = asRouteIndex(s)       // reuse: "#N"/"N" -> int, else 0
+        if n > 0 then
+            nums.push(n)
+        else
+            bad.push(s)
+        end if
+    end for
+    return {"nums": nums, "bad": bad}
+end function
+
+// PURE: given the ordered list of held proxy hops (as the relay built them, first->end),
+// return the IPs in the order they should be CLEANED on exit = REVERSE (end box first,
+// back to the first hop), so each box's shell-disconnect "connection closed" line is the
+// last thing written there and gets wiped. Unit-testable.
+relayCleanOrder = function(held)
+    out = []
+    if held == null or not (held isa list) then return out
+    i = held.len - 1
+    while i >= 0
+        h = held[i]
+        ip = "?"
+        if h isa map and h.hasIndex("local") then ip = h.local
+        out.push(ip)
+        i = i - 1
+    end while
+    return out
+end function
+
+// Which saved routes are usable as proxies (we own them = a saved login exists)?
+// Returns a list of {idx, pub, local, user} (root login preferred). Reuse of the route DB.
+relayProxyList = function()
+    out = []
+    routes = loadRoutes()
+    i = 0
+    for r in routes
+        i = i + 1
+        best = ""
+        for c in r.logins
+            if c.pass == "" then continue
+            if c.user == "root" then
+                best = "root"
+                break
+            end if
+            if best == "" then best = c.user
+        end for
+        if best != "" then out.push({"idx": i, "pub": r.pub, "local": r.local, "user": best})
+    end for
+    return out
+end function
+
+// Resolve the forwarded ssh/ftp services for `box` behind public `pub` (same lookup
+// loginShellWith uses), returning [{p:num, s:"ssh"|"ftp"}], ssh first. Falls back to the
+// standard ports [22, 21] when the router exposes nothing we can match - so a relay hop
+// still attempts a login rather than dead-ending on a thin port list. RECON only.
+relayHopServices = function(pub, box)
+    svcs = []
+    router = get_router(pub)
+    if router != null then
+        ports = used_ports(router)
+        if ports != null and typeof(ports) == "list" then
+            for p in ports
+                if p.is_closed then continue
+                if box != "" and p.get_lan_ip != box then continue
+                num = port_number(p)
+                sname = ""
+                info = port_info(router, p)
+                if info != null and typeof(info) == "string" then
+                    parts = splitFirst(info)
+                    if parts[0] != "" then sname = parts[0].lower
+                end if
+                if sname == "" then
+                    if num == 21 then
+                        sname = "ftp"
+                    else
+                        sname = "ssh"
+                    end if
+                end if
+                if sname != "ssh" and sname != "ftp" then continue
+                svcs.push({"p": num, "s": sname})
+            end for
+        end if
+    end if
+    if svcs.len == 0 then
+        svcs.push({"p": 22, "s": "ssh"})
+        svcs.push({"p": 21, "s": "ftp"})
+    end if
+    return svcs
+end function
+
+// Re-enter ONE owned proxy with a credentialed login (NO exploitation). `srcShell` is the
+// shell to connect FROM (the previous proxy in the chain), or null to connect from the
+// player's own machine (get_shell) for the first hop - this is what ssh-chains the relay
+// box to box. Tries ssh first, then ftp, each saved cred (root first). Verifies the landed
+// shell is actually ON `box` (host_computer.local_ip == box) when box is known. Returns a
+// verified shell on the proxy, or null.
+relayHopShell = function(srcShell, pub, box, creds)
+    if creds == null or creds.len == 0 then return null
+    conn = srcShell
+    if conn == null then conn = get_shell
+    if conn == null then return null
+    svcs = relayHopServices(pub, box)
+    for svc in svcs
+        if svc.s != "ssh" then continue
+        for cr in creds
+            sh = conn.connect_service(pub, svc.p, cr.user, cr.pass, "ssh")
+            if typeof(sh) == "shell" then
+                hc = sh.host_computer
+                if hc != null and (box == "" or hc.local_ip == box) then
+                    print("  <color=#55FF55>[relay] logged in as " + cr.user + " via ssh:" + svc.p + " - shell on " + box + ".</color>")
+                    return sh
+                end if
+            end if
+        end for
+    end for
+    for svc in svcs
+        if svc.s != "ftp" then continue
+        for cr in creds
+            sh = conn.connect_service(pub, svc.p, cr.user, cr.pass, "ftp")
+            if typeof(sh) == "shell" then
+                hc = sh.host_computer
+                if hc != null and (box == "" or hc.local_ip == box) then
+                    print("  <color=#55FF55>[relay] logged in as " + cr.user + " via ftp:" + svc.p + " - shell on " + box + ".</color>")
+                    return sh
+                end if
+            end if
+        end for
+    end for
+    return null
+end function
+
+// Clean the held chain in REVERSE order (end box first, back to the first hop). Reuses the
+// existing cleanMachine() on each shell we hold - we re-entered our own proxies as root, so
+// the /var write succeeds. Reports per box + a summary. `held` = [{shell, pub, local}, ...]
+// in chain order (first -> end); relayCleanOrder decides the visit order.
+cleanRelayChain = function(held)
+    if held == null or held.len == 0 then
+        print("<color=#FFAA00>[relay] no held proxies to clean.</color>")
+        return
+    end if
+    print("<color=#55FFFF>[relay] cleaning the proxy chain in REVERSE order (end box first) ...</color>")
+    cleaned = []
+    couldnt = []
+    i = held.len - 1
+    while i >= 0
+        h = held[i]
+        ip = h.local
+        acc = {"kind": "shell", "val": h.shell, "ip": ip}
+        print("<color=#55FFFF>-- " + ip + " --</color>")
+        state = cleanMachine(acc, ip)
+        updateRouteLog(ip, state)
+        if state == "cleaned" or state == "empty" then
+            cleaned.push(ip)
+        else
+            couldnt.push(ip + " (" + state + ")")
+        end if
+        i = i - 1
+    end while
+    print("")
+    print("<color=#55FF55>[relay] chain clean: cleaned " + cleaned.len + "/" + held.len + " proxy box(es).</color>")
+    if cleaned.len > 0 then print("  <color=#55FF55>cleaned: " + cleaned.join(", ") + "</color>")
+    if couldnt.len > 0 then print("  <color=#FFAA00>couldn't clean: " + couldnt.join(", ") + " - no write access (re-root it) or the handle's gone.</color>")
+end function
+
+// Build + walk the proxy chain, hand off a terminal on the end box, clean on the way back.
+//   nums = ordered list of route numbers (the chain, first -> end)
+// Returns true if it reached the end box + handed off, else false (honest stop).
+relayRoute = function(nums)
+    if nums == null or nums.len == 0 then
+        print("<color=#FF5555>relay: no proxies given. Usage: relay <#a> <#b> ... <#end>  (numbers from 'routes'/'relay').</color>")
+        return false
+    end if
+    if nums.len > RELAY_CAP then
+        print("<color=#FFAA00>relay: " + nums.len + " proxies exceeds the " + RELAY_CAP + "-hop cap - trim the chain.</color>")
+        return false
+    end if
+    // resolve each route number up-front so a bad one fails BEFORE we start connecting
+    chain = []       // [{idx, pub, local, creds}]
+    for n in nums
+        r = routeByIndex(n)
+        if r == null then
+            print("<color=#FF5555>relay: no route #" + n + " - type 'routes' to see them, or 'relay' for proxy-eligible ones.</color>")
+            return false
+        end if
+        creds = loginsFromRoute(r.pub, r.local)
+        if creds.len == 0 then
+            print("<color=#FF5555>relay: route #" + n + " (" + r.pub + " -> " + r.local + ") has no saved login - you don't own it yet.</color>")
+            print("  <color=#888888>root it first (root/jump/creds save the login), then it can be a proxy.</color>")
+            return false
+        end if
+        chain.push({"idx": n, "pub": r.pub, "local": r.local, "creds": creds})
+    end for
+    labels = []
+    for c in chain
+        labels.push("#" + c.idx + " " + c.local)
+    end for
+    endc = chain[chain.len - 1]
+    print("<color=#55FFFF>ReCoil relay</color>  chaining out through " + chain.len + " owned proxy(ies): " + labels.join(" -> ") + "   (work from " + endc.local + ", then clean back)")
+    // --- chain out, box to box (each hop connects FROM the previous proxy's shell) ---
+    held = []        // [{shell, pub, local}] in chain order
+    prevShell = null
+    hop = 0
+    for c in chain
+        hop = hop + 1
+        from = "your machine"
+        if prevShell != null then from = chain[hop - 2].local
+        print("<color=#888888>[relay] hop " + hop + "/" + chain.len + ": re-entering proxy " + c.local + " (" + c.pub + ") from " + from + " with its saved login ...</color>")
+        sh = relayHopShell(prevShell, c.pub, c.local, c.creds)
+        if sh == null then
+            print("<color=#FFAA00>[relay] couldn't re-enter proxy #" + c.idx + " (" + c.pub + " -> " + c.local + ") with its saved login.</color>")
+            print("  <color=#888888>the saved creds may be stale, ssh/ftp isn't forwarded, or the box is down. Re-root it (root/jump) to refresh the login, then retry. Stopping here - the chain is only as long as its reachable proxies.</color>")
+            if held.len > 0 then
+                print("  <color=#888888>cleaning the " + held.len + " proxy(ies) already entered before backing out ...</color>")
+                cleanRelayChain(held)
+            end if
+            return false
+        end if
+        held.push({"shell": sh, "pub": c.pub, "local": c.local})
+        prevShell = sh
+    end for
+    // --- we hold a shell on the end box: record it + hand off ---
+    globals.lastShell = held[held.len - 1].shell
+    globals.lastShellIp = endc.local
+    globals.lastAccess = {"kind": "shell", "val": globals.lastShell, "ip": endc.local}
+    clearShellless(endc.local)
+    refreshStatus(endc.pub, endc.local)
+    print("<color=#55FF55>[relay] chain up: you are on the end box " + endc.local + " via " + chain.len + " proxy(ies). Handing you a terminal.</color>")
+    print("<color=#888888>[relay] when you close the terminal, ReCoil will clean every proxy's /var/system.log in REVERSE order (end box first). If closing the terminal does NOT return you to ReCoil, tell me - start_terminal may halt the script and we'll clean BEFORE the handoff instead.</color>")
+    doHandoff
+    // --- back from the terminal (only if start_terminal returned control): reverse clean ---
+    print("")
+    print("<color=#55FFFF>[relay] back from the terminal - wiping your tracks along the chain.</color>")
+    cleanRelayChain(held)
+    return true
+end function
+
+// Command entry. line = whole typed line, tok = space-split tokens.
+doRelay = function(line, tok)
+    if tok.len >= 2 and (tok[1].lower == "-h" or tok[1].lower == "--help" or tok[1].lower == "help") then
+        print("relay / prox - route OUT through proxies YOU own, work from the end box, clean back.")
+        print("  relay <#a> <#b> ... <#end>   chain through saved routes #a -> #b -> ... -> #end,")
+        print("                               then hand you a terminal on #end; cleans each proxy's")
+        print("                               /var/system.log in REVERSE order when you come back.")
+        print("  relay                        list which saved routes can be used as proxies")
+        print("                               (the ones you own = a saved login).")
+        print("  Re-entry is a credentialed login (connect_service) to boxes you ALREADY rooted -")
+        print("  no exploitation, no file grab. Numbers come from 'routes' / 'relay'.")
+        return
+    end if
+    if tok.len < 2 then
+        px = relayProxyList()
+        if px.len == 0 then
+            print("<color=#FFAA00>relay: no saved routes with a login yet - nothing to proxy through.</color>")
+            print("  <color=#888888>root a box (root/jump/creds) so its login is saved, then: relay <#a> <#b> ... <#end>.</color>")
+            return
+        end if
+        print("<color=#55FFFF>Proxy-eligible saved routes (" + px.len + "):</color>  (you own these - a login is saved)")
+        print("  " + pad("#", 4) + pad("public", 17) + pad("victim", 17) + "login")
+        for p in px
+            print("  " + pad("#" + p.idx, 4) + pad(p.pub, 17) + pad(p.local, 17) + p.user)
+        end for
+        print("  <color=#888888>chain them with: relay <#a> <#b> ... <#end>   (order = out-bound hop order; last = where you work)</color>")
+        return
+    end if
+    parsed = parseRelayArgs(tok[1:])
+    if parsed.bad.len > 0 then print("<color=#888888>relay: ignored non-route-number token(s): " + parsed.bad.join(", ") + "</color>")
+    if parsed.nums.len == 0 then
+        print("<color=#FF5555>relay: give route numbers, e.g. relay 3 1 5  (from 'routes'/'relay'). 'relay -h' for help.</color>")
+        return
+    end if
+    relayRoute(parsed.nums)
+end function
