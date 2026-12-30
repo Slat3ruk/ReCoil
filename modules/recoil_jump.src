@@ -570,7 +570,7 @@ end function
 
 // From an INSIDE-the-LAN metaxploit vantage, net_use the victim's own services
 // (real ports, not just forwarded) and overflow for a SHELL on the victim.
-getVictimShellInside = function(metaInside, victimIp)
+getVictimShellInside = function(metaInside, victimIp, extraPorts = null)
     globals.overflowBudget = OVERFLOW_BUDGET
     // The inside stage scans the VICTIM's OWN service libs (reached from inside the
     // LAN) - a DIFFERENT machine than the foothold's public libs the direct/foothold
@@ -580,7 +580,29 @@ getVictimShellInside = function(metaInside, victimIp)
     // number results within this stage to avoid re-firing a victim vuln.
     globals.firedNums = {}
     t = newTally("inside")
+    // Build the port probe list. A caller (e.g. walk) can pass extraPorts = the victim's
+    // REAL forwarded ports, enumerated from the gateway (device_ports) - those are tried
+    // FIRST so a service on a non-standard port isn't missed by the fixed fallback list.
+    // RECON-supplied port numbers only; the exploitation step below is unchanged.
+    probePorts = []
+    seenPort = {}
+    if extraPorts != null and extraPorts isa list then
+        for ep in extraPorts
+            n = ep
+            if typeof(n) == "string" then n = n.to_int
+            if n != null and not seenPort.hasIndex(n) then
+                seenPort[n] = 1
+                probePorts.push(n)
+            end if
+        end for
+    end if
     for num in [0, 22, 21, 80, 3306, 25, 443, 23, 8080]
+        if not seenPort.hasIndex(num) then
+            seenPort[num] = 1
+            probePorts.push(num)
+        end if
+    end for
+    for num in probePorts
         if globals.overflowBudget <= 0 then break
         sess = metaInside.net_use(victimIp, num)
         if sess == null then continue
