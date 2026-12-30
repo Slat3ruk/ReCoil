@@ -671,7 +671,13 @@ doFetch = function(pub, local, pathArg)
             print("  <color=#888888>downloading it with get (scp) via the shell ...</color>")
             doGet(rpath, home_dir)
         else
-            print("  <color=#FFAA00>couldn't land a shell on " + fileTargetTag() + " by any lever - scp needs one. If you get a shell another way, run 'get " + rpath + "'.</color>")
+            // v2.63: wall-honest - landVictimShell already tried every lever, so don't
+            // bounce the player to jump/root (which dead-end the same way). Name what
+            // was exhausted and flag the admin-cap as a POSSIBILITY (ReCoil can't detect
+            // it - that line is engine-printed, not returned - so word it as 'if you saw').
+            print("  <color=#FFAA00>couldn't land a shell on " + fileTargetTag() + " - tried the overflow sweep, the deep pivot and an ssh/ftp login, none returned a shell. scp needs one to copy a binary, so this file can't be pulled from here right now.</color>")
+            print("  <color=#888888>  if the fires above showed 'attack intercepted by administrator / Forcing guest user', an admin may be online capping access at guest - that can POSSIBLY ease when no admin is on, so a retry later is worth a try.</color>")
+            print("  <color=#888888>  otherwise this box looks shell-less to us (no shell-returning vuln, and no ssh/ftp port to log into) - another contract may be the move. (If you land a shell another way, 'get " + rpath + "' still works.)</color>")
         end if
         return
     end if
