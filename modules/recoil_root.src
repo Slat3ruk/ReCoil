@@ -255,12 +255,54 @@ end function
 // credentialed ssh/ftp login -> recover creds via the inside probe then the login
 // again + the v2.61 root-unlock. Returns a raw shell object on boxIp, or null. Reuses
 // the existing levers - no new exploit code - and sets lastShell/lastAccess on success.
+// v2.68: read a shell's REAL local_ip (where it ACTUALLY lands), never a possibly-
+// mislabeled ip tag. A bounce can land a shell on an INTERMEDIATE box yet get recorded
+// under the target's ip - trusting the tag made landVictimShell reuse the wrong-box shell
+// and skip the pivot entirely. "" when sh isn't a readable shell. Tolerates an offline
+// mock (a map carrying host_computer.local_ip); in-game host_computer/local_ip are
+// intrinsics on a real shell (typeof "shell"/"ftpShell").
+shellLocalIp = function(sh)
+    if sh == null then return ""
+    t = typeof(sh)
+    if t == "shell" or t == "ftpShell" then
+        c = sh.host_computer
+        if c == null then return ""
+        lip = c.local_ip
+        if lip != null then return lip
+        return ""
+    end if
+    if sh isa map and sh.hasIndex("host_computer") then
+        c = sh.host_computer
+        if c != null and c isa map and c.hasIndex("local_ip") then return c.local_ip
+    end if
+    return ""
+end function
+
 landVictimShell = function(pubIp, boxIp)
     if boxIp == "" then return null
-    // 1) a shell we already hold on this box
-    if lastShell != null and lastShellIp == boxIp then return lastShell
+    globals.ltpAnchor = null
+    // 1) a shell we already hold whose REAL local_ip IS this box (verify, don't trust a
+    //    possibly-mislabeled ip tag). If instead we hold a shell on a DIFFERENT box, it's
+    //    an INTERMEDIATE a bounce landed on - keep it as a pivot anchor (captured NOW,
+    //    before the tiers below can clobber lastShell) so landThenPivot can anchor on it.
+    if lastShell != null then
+        rip = shellLocalIp(lastShell)
+        if rip == boxIp and rip != "" then
+            print("  <color=#888888>[pivot] reusing the shell already held on " + boxIp + ".</color>")
+            return lastShell
+        end if
+        if rip != "" and rip != boxIp then globals.ltpAnchor = {"shell": lastShell, "ip": rip}
+    end if
     la = globals.lastAccess
-    if la != null and la isa map and la.hasIndex("kind") and la.kind == "shell" and la.hasIndex("ip") and la.ip == boxIp then return la.val
+    if la != null and la isa map and la.hasIndex("kind") and la.kind == "shell" and la.hasIndex("val") then
+        rip2 = shellLocalIp(la.val)
+        if rip2 == boxIp and rip2 != "" then
+            print("  <color=#888888>[pivot] reusing the held shell on " + boxIp + ".</color>")
+            return la.val
+        end if
+        if rip2 != "" and rip2 != boxIp and globals.ltpAnchor == null then globals.ltpAnchor = {"shell": la.val, "ip": rip2}
+    end if
+    if globals.ltpAnchor != null then print("  <color=#888888>[pivot] hold a shell on intermediate " + globals.ltpAnchor.ip + " (recorded under " + boxIp + ") - will anchor the pivot on it.</color>")
     // 2) overflow routes: vuln sweep, then deep pivot
     globals.firedNums = {}
     globals.skippedDetail = []
@@ -315,6 +357,29 @@ end function
 // any candidate == targetIp is skipped (we don't try to pivot a box onto itself).
 landThenPivot = function(pubIp, targetIp)
     if targetIp == "" then return null
+    print("  <color=#888888>[pivot] landThenPivot -> " + targetIp + " (anchor held=" + (globals.ltpAnchor != null) + ")</color>")
+    // (0) v2.68: a SHELL we ALREADY hold on an intermediate (captured in landVictimShell
+    //     before its tiers ran) - anchor metaxploit on it right now and probe the target
+    //     from inside. This is the common case: a guest bounce lands a shell on the
+    //     intermediate, recorded under the target's ip.
+    if globals.ltpAnchor != null then
+        a = globals.ltpAnchor
+        print("  <color=#55FFFF>  deeper pivot: anchoring on the intermediate shell @ " + a.ip + " to reach " + targetIp + " from inside ...</color>")
+        mi = attachMetax(a.shell)
+        if mi == null then
+            print("  <color=#FFAA00>  deeper pivot: couldn't anchor metaxploit on " + a.ip + ".</color>")
+        else
+            globals.lastMetaInside = mi
+            vsh = getVictimShellInside(mi, targetIp)
+            if vsh != null then
+                print("  <color=#55FF55>  deeper pivot: landed a SHELL on the target " + targetIp + " via the intermediate " + a.ip + "!</color>")
+                return vsh
+            end if
+            print("  <color=#FFAA00>  deeper pivot: " + targetIp + " didn't answer from the intermediate " + a.ip + ".</color>")
+        end if
+    end if
+    // build a candidate list of intermediate IPs to LAND a fresh shell on (when we don't
+    // already hold one, e.g. a guest FILE handle), dedup, skip any == target:
     cands = []
     seen = {}
     // (1) a readable handle we hold (computer/shell) can name its own box
@@ -344,11 +409,13 @@ landThenPivot = function(pubIp, targetIp)
             end for
         end if
     end if
+    print("  <color=#888888>[pivot] intermediate candidates: " + cands.join(", ") + "</color>")
     if cands.len == 0 then return null
     for interIp in cands
         ish = null
-        if lastShell != null and lastShellIp == interIp then
+        if lastShell != null and shellLocalIp(lastShell) == interIp then
             ish = lastShell
+            print("  <color=#888888>[pivot] already hold a shell on " + interIp + " - anchoring on it.</color>")
         else
             print("  <color=#55FFFF>  deeper pivot: no shell to anchor on yet - landing one on the intermediate " + interIp + " first (to reach " + targetIp + ") ...</color>")
             globals.ltpActive = true
