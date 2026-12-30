@@ -64,6 +64,57 @@ readWalkFile = function(path)
     return parseWalkHops(content.split(char(10)))
 end function
 
+// RECON ONLY (no overflow, no exploit): from a shell we hold on the gateway, read the
+// gateway's own router and ask for the forwarded ports of the next box (device_ports),
+// so the inside probe tries the target's REAL ports, not just a fixed guess-list. Runs a
+// tiny native get_router()/device_ports script ON the gateway (same build/launch +
+// get_custom_object readback as insideMapRead) and returns the port numbers as a list of
+// strings ([] when the box forwards nothing visible here, or the recon couldn't run).
+buildPortsPayload = function(targetIp)
+    P = []
+    P.push("r = get_router()")
+    P.push("s = """"")
+    P.push("if r != null then")
+    P.push("    dp = device_ports(r, """ + targetIp + """)")
+    P.push("    if dp isa list then")
+    P.push("        for p in dp")
+    P.push("            s = s + port_number(p) + char(10)")
+    P.push("        end for")
+    P.push("    end if")
+    P.push("end if")
+    P.push("get_custom_object.tports = s")
+    return P.join(char(10))
+end function
+
+insideTargetPorts = function(interShell, targetIp)
+    out = []
+    if interShell == null then return out
+    comp = interShell.host_computer
+    if comp == null then return out
+    wdir = "/home/guest"
+    comp.touch(wdir, "rc_ports.src")
+    f = comp.File(wdir + "/rc_ports.src")
+    if f == null then return out
+    f.set_content(buildPortsPayload(targetIp))
+    if get_custom_object.hasIndex("tports") then get_custom_object.remove("tports")
+    interShell.build(wdir + "/rc_ports.src", wdir)
+    interShell.launch(wdir + "/rc_ports")
+    wait(1)
+    raw = ""
+    if get_custom_object.hasIndex("tports") then raw = get_custom_object.tports
+    // tidy the recon script + its binary (leave nothing behind)
+    bf = comp.File(wdir + "/rc_ports.src")
+    if bf != null then bf.delete
+    bb = comp.File(wdir + "/rc_ports")
+    if bb != null then bb.delete
+    if typeof(raw) != "string" or raw == "" then return out
+    for line in raw.split(char(10))
+        tk = line.trim
+        if tk != "" then out.push(tk)
+    end for
+    return out
+end function
+
 // Drive the EXISTING pivot primitives along an explicit, operator-given route.
 //   pubIp  = public front of the route
 //   hops   = ordered internal hops; the LAST entry is the destination/target
@@ -112,9 +163,19 @@ walkRoute = function(pubIp, hops)
             return false
         end if
         globals.lastMetaInside = meta
-        nsh = getVictimShellInside(meta, nextIp)
+        // Enumerate the next box's REAL forwarded ports from the gateway (recon) so a
+        // service on a non-standard port isn't missed - then probe those first.
+        realPorts = insideTargetPorts(curShell, nextIp)
+        if realPorts.len > 0 then
+            print("<color=#888888>[walk] hop " + i + ": " + nextIp + " forwards port(s) " + realPorts.join(", ") + " (from " + curIp + ") - probing those first.</color>")
+        else
+            print("<color=#888888>[walk] hop " + i + ": no forwarded ports to " + nextIp + " seen from " + curIp + " - trying the standard service ports.</color>")
+        end if
+        nsh = getVictimShellInside(meta, nextIp, realPorts)
         if nsh == null then
-            print("<color=#FFAA00>[walk] hop " + i + ": " + nextIp + " gave up no shell to our levers from " + curIp + " - the route is broken at this box (wrong hop, or it's a genuine wall). Stopping.</color>")
+            extra = ""
+            if realPorts.len == 0 then extra = " It exposes NO forwarded port on this gateway, so there's no service to stand on here (a genuine wall, like a ping-only box)."
+            print("<color=#FFAA00>[walk] hop " + i + ": " + nextIp + " gave up no shell to our levers from " + curIp + " - the route is broken at this box (wrong hop, or it's a genuine wall)." + extra + " Stopping.</color>")
             return false
         end if
         print("<color=#55FF55>[walk] hop " + i + ": shell on " + nextIp + ".</color>")
