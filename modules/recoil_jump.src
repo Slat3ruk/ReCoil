@@ -622,10 +622,49 @@ getVictimShellInside = function(metaInside, victimIp)
     return null
 end function
 
+// Generalized deeper pivot (v2.65): when we already hold a SHELL on an INTERMEDIATE
+// box (a bounce/cache/foothold landed us there, its local_ip != the mission target),
+// anchor metaxploit ON that intermediate and net_use the target from inside it - this
+// reaches a target on a DIFFERENT subnet that the public foothold may have no route to.
+// Reuses attachMetax + getVictimShellInside. Returns a shell verified on targetIp, or
+// null (honestly: deeper than one pivot through what we hold reaches). Shared by the
+// deep-pivot path, so jump / ded / fetch (landVictimShell) all inherit it.
+pivotThroughHeld = function(pubIp, targetIp)
+    if targetIp == "" then return null
+    inters = []
+    if lastShell != null and lastShellIp != "" and lastShellIp != targetIp then inters.push({"sh": lastShell, "ip": lastShellIp})
+    if globals.pivotHold != null and globals.pivotHold isa map and globals.pivotHold.hasIndex("shell") and globals.pivotHold.hasIndex("ip") and globals.pivotHold.ip != targetIp then inters.push({"sh": globals.pivotHold.shell, "ip": globals.pivotHold.ip})
+    seen = {}
+    for it in inters
+        if seen.hasIndex(it.ip) then continue
+        seen[it.ip] = 1
+        if it.sh == null then continue
+        print("  <color=#55FFFF>  deeper pivot: anchoring on the intermediate " + it.ip + " to reach " + targetIp + " from inside its network ...</color>")
+        mi = attachMetax(it.sh)
+        if mi == null then
+            print("  <color=#FFAA00>  deeper pivot: couldn't anchor metaxploit on " + it.ip + ".</color>")
+            continue
+        end if
+        globals.lastMetaInside = mi
+        vsh = getVictimShellInside(mi, targetIp)
+        if vsh != null then
+            print("  <color=#55FF55>  deeper pivot: landed a SHELL on the target " + targetIp + " via the intermediate " + it.ip + "!</color>")
+            return vsh
+        end if
+        print("  <color=#FFAA00>  deeper pivot: " + targetIp + " didn't answer from " + it.ip + " - it may be deeper still.</color>")
+    end for
+    return null
+end function
+
 // Orchestrate the deep pivot: foothold shell -> metaxploit inside -> victim shell.
+// Falls back to pivoting through an intermediate we already hold (pivotThroughHeld).
 deepPivotShell = function(pubIp, localIp)
     footShell = getFootholdShell(pubIp)
     if footShell == null then
+        // no fresh foothold shell - but we may already hold a shell on an intermediate
+        // that has a route to the target. Try pivoting through it before giving up.
+        held = pivotThroughHeld(pubIp, localIp)
+        if held != null then return held
         print("  <color=#FFAA00>  deep pivot: no SHELL on the foothold either - the router and forwarded services gave no shell-returning vuln (see the [foothold] counts above). Dead end for the local-exploit route here.</color>")
         return null
     end if
@@ -642,7 +681,11 @@ deepPivotShell = function(pubIp, localIp)
     globals.lastMetaInside = metaInside   // keep it for the optArg route-in probe
     vsh = getVictimShellInside(metaInside, localIp)
     if vsh == null then
-        print("  <color=#FFAA00>  deep pivot: from inside, net_use to " + localIp + " still found no shell (and guest ssh/ftp didn't connect). This victim exposes no shell to us at all - next lever is a password-reset vuln. Send this over.</color>")
+        // the public foothold couldn't reach the target - try anchoring on an
+        // intermediate we already hold (it may have a route the foothold lacks).
+        held = pivotThroughHeld(pubIp, localIp)
+        if held != null then return held
+        print("  <color=#FFAA00>  deep pivot: from inside, net_use to " + localIp + " still found no shell (and guest ssh/ftp didn't connect). This victim exposes no shell to us at all, even via an intermediate we hold - it's deeper than one pivot reaches. Next lever is a password-reset vuln. Send this over.</color>")
         return null
     end if
     print("  <color=#55FF55>  deep pivot: landed a SHELL on the victim " + localIp + " from inside!</color>")

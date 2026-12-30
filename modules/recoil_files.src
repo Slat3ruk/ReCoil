@@ -640,8 +640,32 @@ doFetch = function(pub, local, pathArg)
     end if
     rpath = filePathResolve(pathArg.trim)
     node = accFile(acc, rpath)
+    // v2.65: if the path won't open, we may be sitting on an INTERMEDIATE box (the
+    // bounce landed short of the mission target), not the box that holds the file.
+    // Pivot onto the real target (landVictimShell deep-pivots through what we hold)
+    // and retry - so a deeper multi-NAT target is reached in the same command.
+    if (node == null or not (node isa map)) then
+        tgtIp = shownIp
+        if tgtIp == "" then tgtIp = acc.ip
+        onTarget = false
+        ac = accessComputer(acc)
+        if ac != null then
+            lip = ac.local_ip
+            if lip != null and lip == tgtIp then onTarget = true
+        end if
+        if not onTarget and tgtIp != "" then
+            dpub = pub
+            if dpub == "" then dpub = resolvePubFor(tgtIp)
+            print("  <color=#888888>" + rpath + " isn't on the handle we hold - it looks like an intermediate box, not " + tgtIp + " itself. Pivoting onto the target to reach the file ...</color>")
+            psh = landVictimShell(dpub, tgtIp)
+            if psh != null then
+                acc = globals.lastAccess
+                node = accFile(acc, rpath)
+            end if
+        end if
+    end if
     if node == null or not (node isa map) then
-        print("  <color=#FFAA00>can't open " + rpath + " on " + fileTargetTag() + ".</color>")
+        print("  <color=#FFAA00>can't open " + rpath + " on " + fileTargetTag() + " - either the file isn't there, or the target is deeper than the pivot could reach.</color>")
         return
     end if
     if node.is_folder then
