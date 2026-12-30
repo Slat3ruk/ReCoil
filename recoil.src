@@ -53,7 +53,7 @@
 //
 // =====================================================================
 
-RECOIL_VERSION = "2.65"
+RECOIL_VERSION = "2.66"
 
 // ---------- command-line arguments (handled BEFORE loading libs) ----------
 arg0 = ""
@@ -144,6 +144,7 @@ firedNums = {}       // zones whose overflow returned a NUMBER (firewall/passwor
 lastMetaInside = null // a metaxploit lib anchored on the foothold (inside-LAN vantage), kept for the optArg probe
 pivotShell = null    // an intermediate SHELL on the victim's own subnet, captured by argProbe - anchor metax on it to reach a victim one hop deeper (multi-hop)
 pivotHold = null     // {shell, ip} of the intermediate pivot a successful multi-hop creds anchored on - kept so 'jump' can scp metaxploit to a 2-hop victim THROUGH it (same subnet), not from home
+ltpActive = false    // re-entry guard for landThenPivot (v2.66): true while it is landing a shell on an intermediate via landVictimShell, so that inner call does not recurse back into landThenPivot
 winLever = null      // {mode, port, zone, arg} of the exploit path that last got us IN (cached per route so 'go' replays it)
 winZone = ""         // the vuln label of the winning overflow (a hint - tryLibForVictim/argProbe set it on a readable find)
 edbFireSvc = null    // {service, version} of the lib a fire is for right now - set before an overflow so a string result teaches the exploit-DB which lib@version the gating precondition belongs to; null = don't attribute

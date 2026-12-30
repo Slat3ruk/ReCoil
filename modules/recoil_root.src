@@ -284,6 +284,12 @@ landVictimShell = function(pubIp, boxIp)
             end if
         end if
     end if
+    // 5) v2.66: still nothing, but a bounce/sweep may have left us sitting on an
+    //    INTERMEDIATE box (its local_ip != this target) with only a weak handle and
+    //    no SHELL to anchor a deeper pivot on. Land a real (often root) shell on that
+    //    intermediate via the SAME ladder, then pivot onto the target from inside it.
+    //    Guarded against re-entry so the inner landVictimShell can't loop.
+    if sh == null and not globals.ltpActive then sh = landThenPivot(pubIp, boxIp)
     if sh != null then
         globals.lastShell = sh
         globals.lastShellIp = boxIp
@@ -291,6 +297,41 @@ landVictimShell = function(pubIp, boxIp)
         clearShellless(boxIp)
     end if
     return sh
+end function
+
+// v2.66: when the ladder above couldn't reach the target but we're currently on an
+// INTERMEDIATE box (a bounce landed us there, local_ip != the target), land a shell
+// on that intermediate first - reusing the full landVictimShell ladder, which recovers
+// root by ssh-login/root-unlock exactly as `ded` does - then anchor metaxploit on it
+// and net_use the target from inside (pivotThroughHeld). This turns "no shell to anchor
+// from" into "a shell on the intermediate to anchor from", so the honest "deeper than
+// the pivot could reach" is only reported AFTER a real from-inside probe.
+// Non-recursive: ltpActive stops the inner landVictimShell from re-entering here, and
+// interIp == targetIp bails (we don't try to pivot a box onto itself).
+landThenPivot = function(pubIp, targetIp)
+    if targetIp == "" then return null
+    la = globals.lastAccess
+    if la == null or not (la isa map) then return null
+    interIp = ""
+    ac = accessComputer(la)
+    if ac != null then
+        lip = ac.local_ip
+        if lip != null and lip != "" then interIp = lip
+    end if
+    if interIp == "" or interIp == targetIp then return null
+    // land / reuse a shell on the intermediate
+    if not (lastShell != null and lastShellIp == interIp) then
+        print("  <color=#55FFFF>  deeper pivot: no shell to anchor on yet - landing one on the intermediate " + interIp + " first (to reach " + targetIp + ") ...</color>")
+        globals.ltpActive = true
+        ish = landVictimShell(pubIp, interIp)
+        globals.ltpActive = false
+        if ish == null then
+            print("  <color=#FFAA00>  deeper pivot: couldn't land a shell on the intermediate " + interIp + " - can't anchor a pivot to " + targetIp + ".</color>")
+            return null
+        end if
+    end if
+    // now pivotThroughHeld has a real held shell on the intermediate to anchor on
+    return pivotThroughHeld(pubIp, targetIp)
 end function
 
 doRoot = function(pubIp, localIp)
